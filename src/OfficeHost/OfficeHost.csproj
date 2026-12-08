@@ -25,5 +25,6 @@
     <Using Include="Microsoft.Extensions.Options" />
     <Using Include="OfficeHost" />
     <PackageReference Include="ProjectDefaults" PrivateAssets="all" />
+    <ProjectReference Include="..\OfficeHost.Protocol\OfficeHost.Protocol.csproj" />
   </ItemGroup>
 </Project>

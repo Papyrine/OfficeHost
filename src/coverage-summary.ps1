@@ -21,8 +21,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $xml = [xml] (Get-Content $Report -Raw)
 $files = @{}
-foreach ($class in $xml.SelectNodes("//package[@name='OfficeHost']//class")) {
-    $name = ($class.filename -replace '\\', '/') -replace '^.*src/OfficeHost/', ''
+# the library and its codecs, OfficeHost.Protocol, whose files are named from their project as the library's are
+foreach ($class in $xml.SelectNodes("//package[@name='OfficeHost' or @name='OfficeHost.Protocol']//class")) {
+    $name = ($class.filename -replace '\\', '/') -replace '^.*src/OfficeHost(\.Protocol)?/', ''
     if ($Filter -and -not $name.StartsWith($Filter)) {
         continue
     }

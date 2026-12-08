@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Description>The client side of the cell storage service of SharePoint (MS-FSSHTTP), with no ASP.NET Core, so that a browser app (Blazor WebAssembly) can use it: the shared lock desktop Word and Office for the web take on a document, and opening and saving the document under it. With the FSSHTTPB and FSSHTTPD codecs of OfficeHost.</Description>
+    <IsTrimmable>true</IsTrimmable>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System.Buffers" />
+    <Using Include="System.Buffers.Binary" />
+    <Using Include="System.Buffers.Text" />
+    <Using Include="System.Collections.Frozen" />
+    <Using Include="System.Diagnostics.CodeAnalysis" />
+    <Using Include="System.Globalization" />
+    <Using Include="System.Net" />
+    <Using Include="System.Net.Http" />
+    <Using Include="System.Net.Http.Headers" />
+    <Using Include="System.Numerics" />
+    <Using Include="System.Security.Cryptography" />
+    <Using Include="System.Text.RegularExpressions" />
+    <Using Include="System.Xml" />
+    <Using Include="System.Xml.Linq" />
+    <PackageReference Include="ProjectDefaults" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
