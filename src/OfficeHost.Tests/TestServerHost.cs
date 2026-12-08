@@ -144,6 +144,12 @@ sealed class TestServerHost : IAsyncDisposable
         previous.Dispose();
     }
 
+    /// <summary>
+    /// A handler that sends to the TestServer, for an <see cref="HttpClient"/> of a test's own.
+    /// </summary>
+    public HttpMessageHandler CreateHandler() =>
+        app.GetTestServer().CreateHandler();
+
     public T Service<T>()
         where T : notnull =>
         app.Services.GetRequiredService<T>();

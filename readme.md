@@ -115,6 +115,7 @@ sequenceDiagram
 * The discovery of the WOPI clients, to launch their actions and validate the proof keys of their requests (`X-WOPI-Proof`).
 * Pluggable storage and locks: `FileSystemStorage` and `MemoryLockStore` are included.
 * Desktop Office: Word, Excel and PowerPoint open, edit and save files through the cell storage service of SharePoint ([MS-FSSHTTP]), Word and PowerPoint with the shared lock and coauthoring, Excel with an exclusive lock. See [Desktop Office](#desktop-office).
+* A client of the cell storage service, with no ASP.NET Core, for a browser editor on SharePoint to take Word's shared lock and save under it. See [Cell storage client](#cell-storage-client).
 
 
 ## Usage
@@ -547,6 +548,49 @@ Desktop Word, Excel and PowerPoint open files as they open those of a SharePoint
 The host must use HTTPS with a certificate Windows trusts. A host in the Internet zone opens in Protected View first, as SharePoint Online does. Tested with Word, Excel and PowerPoint for Microsoft 365 16.0.20326 on Windows, with `.docx`, `.xlsx` and `.pptx` files. Notes on what Office does that the specs do not say are in [docs/fsshttp-notes.md](docs/fsshttp-notes.md), how several editors share a file in [docs/fsshttp-concurrency.md](docs/fsshttp-concurrency.md), and the check by hand in [docs/fsshttp-checklist.md](docs/fsshttp-checklist.md).
 
 
+## Cell storage client
+
+The [OfficeHost.Protocol](https://www.nuget.org/packages/OfficeHost.Protocol/) package is the other side: `CellStorageClient`, a client of the cell storage service of SharePoint (or of OfficeHost) for one document, that does what desktop Word does. It has no ASP.NET Core, and is trimmable, so a browser app such as a Blazor WebAssembly editor can use it from a page of the SharePoint site, with the user's sign-in cookie: it takes the shared lock that Word and Office for the web take, rather than checking the document out, and saves under it.
+
+<!-- snippet: CellStorageClient -->
+<a id='snippet-CellStorageClient'></a>
+```cs
+// the cell storage service of the document's web ({web}/_vti_bin/cellstorage.svc/CellStorageService),
+// the document's absolute URL, and an HttpClient that sends the user's sign-in cookie
+var client = new CellStorageClient(http, serviceUrl, documentUrl);
+
+// the shared lock of Word and Office for the web: not Alone when they edit the document too, and
+// FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it
+var join = await client.JoinAsync(TimeSpan.FromMinutes(30));
+var editable = join.Succeeded && join.CoauthStatus == CoauthStatus.Alone;
+
+// the file, and the Storage Index the saves are against
+var bytes = await client.OpenAsync();
+
+// Saved; CoherencyFailure when another saved since the open (open again); Lapsed when the
+// client no longer holds the lock (join again); Failed, with the ErrorCode and ErrorMessage
+var save = await client.SaveAsync(edited);
+
+// within the timeout of the join; Lapsed once it passed, without taking the lock again
+var refresh = await client.RefreshAsync();
+
+// as the page goes away, for fetch with keepalive: POST exit.Body to exit.Url with exit.Headers
+var exit = client.ExitRequest();
+
+// or, while the page is there
+await client.ExitAsync();
+```
+<sup><a href='/src/OfficeHost.Tests/Client/CellStorageClientTests.cs#L95-L120' title='Snippet source file'>snippet source</a> | <a href='#snippet-CellStorageClient' title='Start of snippet'>anchor</a></sup>
+<!-- endSnippet -->
+
+* **The lock:** `JoinAsync` (Coauth `JoinCoauthoring`), `RefreshAsync`, `StatusAsync` (`GetCoauthoringStatus` and `LockStatus`: who is in the session, and who holds the lock) and `ExitAsync`, under Word's SchemaLockID and a ClientID of the client's own. Whether the client holds the lock is measured on its own clock (`HoldsLock`, `LockExpires`, an optional `TimeProvider`): the server would take a lapsed lock again as a join, hiding that others could have taken and saved the document meanwhile, so a lapsed lock is reported, not refreshed.
+* **The document:** `OpenAsync` queries the content (Query Changes), again after each partial answer, as Word does for a large file, and keeps the data elements, the knowledge and the Storage Index. `SaveAsync` puts the whole file as the next revision (Put Changes, `Coalesce`, `CoauthVersioning`, `GetFileProps`, `BypassLockID`, `SchemaLockID`) expecting the server to have the Storage Index the client holds: a save after another client's fails coherency rather than overwriting it. Unchanged chunks are not sent again.
+* **The answers** are small result types (`JoinResult`, `RefreshResult`, `CoauthStatusResult`, `SaveResult`, `CellStorageResult`), with the server's `ErrorCode` and `ErrorMessage`. An answer that is not a cell storage answer (an HTTP error, SharePoint's error page) throws `CellStorageException`.
+* **The requests** are MTOM framed as Word frames them, with a line break before the first boundary and Word's `SOAPAction`, which SharePoint wants; the answers are read by a multipart parser of its own. On SharePoint Server 2016, the shared lock blocks the REST uploads and `CheckOut()` of the holder too, so an editor under it saves with `SaveAsync` (docs/fsshttp-notes.md, "A browser page takes the shared lock").
+
+The FSSHTTPB and FSSHTTPD codecs that OfficeHost serves desktop Office with are in this package, internal.
+
+
 ## Shadow of SharePoint
 
 Before moving users from SharePoint Server, an application can run as a shadow of it, for diagnostics: SharePoint goes on serving desktop Office, and a copy of each exchange goes to a separate deployment of the application, which replays it to its OfficeHost, compares the answers, and logs what differs, at levels of its choosing ("OfficeHost failed", "the responses are different", known differences, not compared). SharePoint's answers never change, nor fail, because of it.
@@ -611,6 +655,11 @@ For desktop Office (`FssHttp/`):
 * `FileChunkerTests`, `FileCellTests`: the file in a cell, its chunking and revisions.
 * `FssHttpServiceTests`, `FileOperationTests`, `PutChangesTests`, `FssHttpCellsTests`, `FssHttpStoreTests`: the sites, the sub-requests and the stores.
 * `CoauthoringSimulationTests`, `ExcelTests`, `PowerPointTests`: simulated Office clients (`WordClient`) opening, editing and coauthoring files.
+
+For the cell storage client (`Client/`):
+
+* `CellStorageClientTests`: `CellStorageClient` against the desktop sites: the shared lock, opening and saving, coherency failures, a lock that lapsed, the exit as plain values.
+* `MtomTests`: its MTOM writer and reader, on answers as SharePoint and OfficeHost write them.
 
 And for both:
 

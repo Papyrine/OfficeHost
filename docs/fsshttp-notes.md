@@ -408,6 +408,27 @@ answers otherwise than SE, which OfficeHost follows, now known differences (`Sha
   `GetChangesFile_MarkCoauthTransitionCompleteAndDownload` and `PollingSubscriptionNotConnected_TransitionToCoauthInHostMode`
   within 1.5 seconds of the open; in the second, one pair, then ExitCoauthoring and ReleaseLock, and the open again.
 
+### A browser page takes the shared lock
+
+A trial on a SharePoint Server 2016 farm (2026-12-09): a page of the site, from the browser, signed in as its user,
+posting to the cell storage service as `src/sharepoint-lab/Compare-CellStorage.ps1` does. It is what
+`CellStorageClient` (OfficeHost.Protocol, readme "Cell storage client") does for a browser editor, rather than
+checking the document out.
+
+- **The page can post MS-FSSHTTP** to `{web}/_vti_bin/cellstorage.svc/CellStorageService` with the user's sign-in
+  cookie, same origin, and needs no request digest (`X-RequestDigest`), unlike the REST API's writes.
+- **The body is MTOM** with the line break before the first boundary ("SharePoint wants a line break before the first
+  MIME boundary", above) and Word's `SOAPAction`, exactly as the script frames it.
+- **Coauth `JoinCoauthoring`** with Word's SchemaLockID `{29358EC1-E813-4793-8E70-ED0344E7B73C}` took the shared lock:
+  `LockType="SchemaLock"`, the file's `vti_sourcecontrollocktype` 1, its lock expiring after the join's `Timeout`.
+  `ExitCoauthoring` released it.
+- **With no session**, `GetCoauthoringStatus` answered `CoauthStatus="Alone"`, where SE answers `None` (and OfficeHost,
+  as SE).
+- **The lock is the holder's too:** while it is held, a REST upload of the file and `CheckOut()` fail with 423
+  (`SPFileLockException`), for the user who holds it as for the others. So an editor under the shared lock saves
+  through the cell storage service, as Word does: a Put Changes of the whole file against the Storage Index it opened
+  with. That save from the browser is not tried yet.
+
 
 ## PowerPoint
 
