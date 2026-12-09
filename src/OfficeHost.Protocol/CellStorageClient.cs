@@ -4,9 +4,9 @@ namespace OfficeHost;
 /// A client of the cell storage service of SharePoint ([MS-FSSHTTP], <c>{web}/_vti_bin/cellstorage.svc/CellStorageService</c>)
 /// for one document, that does what desktop Word does: it takes the shared lock of coauthoring (Coauth
 /// JoinCoauthoring under Word's SchemaLockID), opens the document with Query Changes, and saves it under the lock with
-/// a Put Changes of the whole file against the Storage Index it opened, so that a save after another's fails coherency
-/// rather than overwriting it. With no ASP.NET Core: a browser app (Blazor WebAssembly) can use it, its
-/// <see cref="HttpClient"/> sending the user's sign-in cookie.
+/// a Put Changes of the whole file against the server's Storage Index, which it queries before each save, so that a save
+/// after another's fails coherency rather than overwriting it. With no ASP.NET Core: a browser app (Blazor WebAssembly)
+/// can use it, its <see cref="HttpClient"/> sending the user's sign-in cookie.
 /// </summary>
 /// <remarks>
 /// Requests are MTOM framed as Word frames them, which SharePoint wants (docs/fsshttp-notes.md). Whether the client
@@ -54,8 +54,14 @@ public sealed class CellStorageClient
     Uri serviceUri;
     IdAllocator ids = new(Guid.NewGuid());
     SemaphoreSlim contentGate = new(1, 1);
+    // the cell storage and knowledge of the last Query Changes: after a save, those it was against, so that the next
+    // query brings the save as the server keeps it
     CellStorage? content;
     Knowledge knowledge = Knowledge.Empty;
+    // the SHA-256 of the file the client last opened or saved: a save is against that file only, or the file of a put
+    // whose answer did not come, which the server may have applied
+    byte[]? fileHash;
+    byte[]? unansweredHash;
     TimeSpan? lockTimeout;
     DateTimeOffset lockExpires;
 
@@ -254,7 +260,9 @@ public sealed class CellStorageClient
     /// <summary>
     /// Opens the document: Query Changes of its content ([MS-FSSHTTPB] 3.1.4.2), again after each partial answer with
     /// the knowledge it gave, until one is complete, as Word does. The client keeps the data elements, the knowledge and
-    /// the Storage Index, which <see cref="SaveAsync"/> saves against. Opened again, it is sent what changed since.
+    /// the Storage Index, merging into the Storage Index it has the mappings of the answer's, which SharePoint limits to
+    /// those the client's knowledge lacks. Opened again, it is sent what changed since. The file returned is the one the
+    /// next <see cref="SaveAsync"/> is against.
     /// </summary>
     /// <returns>The bytes of the file.</returns>
     /// <exception cref="CellStorageException">The service did not answer as one, or refused the query.</exception>
@@ -263,58 +271,10 @@ public sealed class CellStorageClient
         await contentGate.WaitAsync(cancel);
         try
         {
-            var storage = content;
-            var known = knowledge;
-            for (var query = 0; ; query++)
-            {
-                if (query >= maxQueries)
-                {
-                    throw new CellStorageException($"The open of {DocumentUrl} had {maxQueries} partial answers");
-                }
-
-                var writer = new MtomWriter();
-                // Word's query of the content (FssHttpBVectors.WordRequests[2] of the tests): the storage manifest and the
-                // cell changes, up to its maximum, with the cell roundtrip options, in protocol version 14
-                var request = new FssHttpBRequest(
-                        userAgent,
-                        [new QueryChangesRequest(1, 0, 2, new(3, CellId.Null), maxDataElements, Knowledge: known)],
-                        new([]),
-                        CellRoundtripOptions: 1,
-                        ProtocolVersion: protocolVersion)
-                    .ToArray();
-                var result = await SendOne(writer, Cell(request, null, new XAttribute("GetFileProps", "true")), cancel);
-                var response = CellResponse(result, "Query Changes");
-                if (response.SubResponses.SingleOrDefault() is not QueryChangesResponse answer)
-                {
-                    throw new CellStorageException(
-                        $"Query Changes of {DocumentUrl} failed: {Describe(response) ?? "no Query Changes sub-response"}",
-                        errorCode: result.ErrorCode);
-                }
-
-                var elements = response.DataElements?.Elements ?? [];
-                storage = storage == null
-                    ? CellStorage.Create(elements, answer.StorageIndex)
-                    : storage.With(elements, answer.StorageIndex);
-                known = answer.Knowledge;
-                if (!answer.Partial)
-                {
-                    break;
-                }
-            }
-
-            byte[] file;
-            try
-            {
-                file = FileCell.Read(storage).Root.ToArray();
-            }
-            catch (Exception exception) when (exception is FssHttpDException or FssHttpBException)
-            {
-                throw new CellStorageException($"The content of {DocumentUrl} is not a file stream: {exception.Message}", inner: exception);
-            }
-
-            content = storage;
-            knowledge = known;
-            return file;
+            var file = await Query(cancel);
+            fileHash = Hash(file);
+            unansweredHash = null;
+            return file.ToArray();
         }
         finally
         {
@@ -325,13 +285,23 @@ public sealed class CellStorageClient
     /// <summary>
     /// Saves the document under the shared lock, as Word saves: one Cell sub-request with <c>Coalesce</c>,
     /// <c>CoauthVersioning</c>, <c>GetFileProps</c>, <c>BypassLockID</c> and <c>SchemaLockID</c>, whose Put Changes
-    /// ([MS-FSSHTTPB] 2.2.2.1.4) has the whole file as the next revision of the one the client opened or last saved,
-    /// expecting the server's Storage Index to be the one it holds. The server refuses it with a coherency failure when
-    /// another client saved meanwhile.
+    /// ([MS-FSSHTTPB] 2.2.2.1.4) has the whole file as the next revision of the server's, expecting the server's Storage
+    /// Index to be the one the client holds.
     /// </summary>
+    /// <remarks>
+    /// The server keeps a save its own way (SharePoint coalesces it into a revision of its own, with data elements of its
+    /// own), so the client does not save against its copy of what it sent: each save first queries the changes since the
+    /// client's last query, as <see cref="OpenAsync"/> does, its own last save among them, and the put is against what
+    /// that answer gives. When the file it gives is not the one the client opened or last saved, another client saved
+    /// since (or the server changed the file): the save is a <see cref="SaveOutcome.CoherencyFailure"/> with no
+    /// ErrorCode, and nothing is put, until <see cref="OpenAsync"/> reads the server's file. One saved between that query
+    /// and the put is refused by the server: a coherency failure on OfficeHost. The file of a save whose answer did not
+    /// come (the save threw) counts as the client's, as the server may have applied it. A file the server already has is
+    /// not put again.
+    /// </remarks>
     /// <param name="file">The bytes of the file, copied.</param>
     /// <exception cref="InvalidOperationException">The document is not open.</exception>
-    /// <exception cref="CellStorageException">The service did not answer as one.</exception>
+    /// <exception cref="CellStorageException">The service did not answer as one, or refused the query.</exception>
     public async Task<SaveResult> SaveAsync(ReadOnlyMemory<byte> file, Cancel cancel = default)
     {
         await contentGate.WaitAsync(cancel);
@@ -348,8 +318,26 @@ public sealed class CellStorageClient
                 return new(SaveOutcome.Lapsed);
             }
 
+            var current = Hash(await Query(cancel));
+            if (!current.AsSpan().SequenceEqual(fileHash) &&
+                !current.AsSpan().SequenceEqual(unansweredHash))
+            {
+                return new(
+                    SaveOutcome.CoherencyFailure,
+                    ErrorMessage: $"{DocumentUrl} changed since the client opened or last saved it: open it again");
+            }
+
+            fileHash = current;
+            unansweredHash = null;
             // the data elements hold slices of the file, which must not change after
-            var update = FileCell.Write(file.ToArray(), content, ids, ChunkingOptions.Default);
+            var bytes = file.ToArray();
+            var update = FileCell.Write(bytes, content, ids, ChunkingOptions.Default);
+            if (update.Added.Count == 0)
+            {
+                // the server has these bytes
+                return new(SaveOutcome.Saved);
+            }
+
             // a Storage Index of a new id, and the Storage Index the client expects, under a new id too, with Serial
             // Numbers of its own for the mappings, and null Serial Numbers on the data elements, as Word puts
             // (docs/fsshttp-notes.md, "Serial Numbers and the expected Storage Index")
@@ -371,6 +359,9 @@ public sealed class CellStorageClient
             var put = new PutChangesRequest(1, index.Id, expected.Id, 0x49, new byte[3], new byte[] { 4, 0, 0 }, ClientKnowledge: knowledge);
             var request = new FssHttpBRequest(userAgent, [put], new(package), ProtocolVersion: protocolVersion).ToArray();
             var writer = new MtomWriter();
+            // the server's file may be this one, even if no answer comes: a later save takes it for the client's
+            var hash = SHA256.HashData(bytes);
+            unansweredHash = hash;
             var result = await SendOne(
                 writer,
                 Cell(
@@ -403,10 +394,11 @@ public sealed class CellStorageClient
             var response = ReadFssHttpB(result.Binary.Value);
             if (result.Succeeded &&
                 response.Error == null &&
-                response.SubResponses.SingleOrDefault() is PutChangesResponse saved)
+                response.SubResponses.SingleOrDefault() is PutChangesResponse)
             {
-                content = update.Storage.With([index], index.Id);
-                knowledge = saved.Knowledge;
+                // the storage and knowledge stay those of the query, which the next one is sent the save against
+                fileHash = hash;
+                unansweredHash = null;
                 return new(SaveOutcome.Saved);
             }
 
@@ -422,6 +414,73 @@ public sealed class CellStorageClient
         {
             contentGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Queries the changes of the content since the client's knowledge, until an answer is not partial, and keeps the
+    /// storage and knowledge of the answers once complete.
+    /// </summary>
+    /// <returns>The tree of the file.</returns>
+    async Task<FileNode> Query(Cancel cancel)
+    {
+        var storage = content ?? CellStorage.Create([], ExtendedGuid.Null);
+        var known = knowledge;
+        for (var query = 0; ; query++)
+        {
+            if (query >= maxQueries)
+            {
+                throw new CellStorageException($"The query of {DocumentUrl} had {maxQueries} partial answers");
+            }
+
+            var writer = new MtomWriter();
+            // Word's query of the content (FssHttpBVectors.WordRequests[2] of the tests): the storage manifest and the
+            // cell changes, up to its maximum, with the cell roundtrip options, in protocol version 14
+            var request = new FssHttpBRequest(
+                    userAgent,
+                    [new QueryChangesRequest(1, 0, 2, new(3, CellId.Null), maxDataElements, Knowledge: known)],
+                    new([]),
+                    CellRoundtripOptions: 1,
+                    ProtocolVersion: protocolVersion)
+                .ToArray();
+            var result = await SendOne(writer, Cell(request, null, new XAttribute("GetFileProps", "true")), cancel);
+            var response = CellResponse(result, "Query Changes");
+            if (response.SubResponses.SingleOrDefault() is not QueryChangesResponse answer)
+            {
+                throw new CellStorageException(
+                    $"Query Changes of {DocumentUrl} failed: {Describe(response) ?? "no Query Changes sub-response"}",
+                    errorCode: result.ErrorCode);
+            }
+
+            known = answer.Knowledge;
+            try
+            {
+                storage = storage.WithChanges(response.DataElements?.Elements ?? [], answer.StorageIndex);
+                if (answer.Partial)
+                {
+                    continue;
+                }
+
+                var file = FileCell.Read(storage).Root;
+                content = storage;
+                knowledge = known;
+                return file;
+            }
+            catch (Exception exception) when (exception is FssHttpDException or FssHttpBException)
+            {
+                throw new CellStorageException($"The content of {DocumentUrl} is not a file stream: {exception.Message}", inner: exception);
+            }
+        }
+    }
+
+    static byte[] Hash(FileNode file)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var segment in file.Segments())
+        {
+            hash.AppendData(segment.Span);
+        }
+
+        return hash.GetHashAndReset();
     }
 
     /// <summary>

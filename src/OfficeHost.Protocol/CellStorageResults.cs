@@ -45,8 +45,8 @@ public sealed record RefreshResult(RefreshOutcome Outcome, CoauthStatus CoauthSt
 /// The answer to <see cref="CellStorageClient.SaveAsync"/>.
 /// </summary>
 /// <param name="ErrorCode">The server's ErrorCode (<c>CellRequestFail</c> for an error in the FSSHTTPB answer, which
-/// <paramref name="ErrorMessage"/> then describes); null when saved, or when the client sent nothing, its lock having
-/// lapsed.</param>
+/// <paramref name="ErrorMessage"/> then describes); null when saved, or when the client put nothing: its lock having
+/// lapsed, or the file having changed on the server.</param>
 public sealed record SaveResult(SaveOutcome Outcome, string? ErrorCode = null, string? ErrorMessage = null);
 
 /// <summary>
@@ -115,8 +115,10 @@ public enum SaveOutcome
     Saved,
 
     /// <summary>
-    /// The document changed on the server since the client opened or last saved it (the Cell error CoherencyFailure,
-    /// 12, of [MS-FSSHTTPB] 2.2.3.2.1): another client saved first. Nothing was saved.
+    /// The document changed on the server since the client opened or last saved it: another client saved first, or the
+    /// server changed the file. Found by the client's query before the put, with no ErrorCode, or refused by the server
+    /// (the Cell error CoherencyFailure, 12, of [MS-FSSHTTPB] 2.2.3.2.1). Nothing was saved, nor will be until
+    /// <see cref="CellStorageClient.OpenAsync"/> reads the server's file.
     /// </summary>
     CoherencyFailure,
 

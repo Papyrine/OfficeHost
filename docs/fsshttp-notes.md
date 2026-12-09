@@ -427,7 +427,54 @@ checking the document out.
 - **The lock is the holder's too:** while it is held, a REST upload of the file and `CheckOut()` fail with 423
   (`SPFileLockException`), for the user who holds it as for the others. So an editor under the shared lock saves
   through the cell storage service, as Word does: a Put Changes of the whole file against the Storage Index it opened
-  with. That save from the browser is not tried yet.
+  with (next section).
+
+### A browser page saves again
+
+A browser editor (Blazor WebAssembly) with `CellStorageClient` of OfficeHost.Protocol 0.12.0, on a SharePoint Server
+2016 site (2026-12-09): it joined, opened with an empty knowledge, saved, and read the file back after each save with
+another open, comparing it with the bytes saved.
+
+- **The first save** worked: SharePoint had the content, and the version went from 4.0 to 5.0. The join (the shared
+  lock, nothing checked out), the exit and its `fetch` as the page goes worked too.
+- **A second save** failed: `CellRequestFail`, Cell error 16 (referenced data element not found). The client had kept
+  its own copy of the first save (the data elements it put, its Storage Index, and the knowledge of the put's answer),
+  and put against it. SharePoint keeps a save with `Coalesce` its own way, so data elements of that copy were gone.
+  This matches what Word was sent after its own saves ("Word's session replayed", above): changes that left the file
+  as it was, a revision of SharePoint's own.
+- **Opening again** after a save (Query Changes with the client's knowledge) failed in the client: "The Storage Index
+  has no Storage Manifest mapping".
+  - Each mapping of a Storage Index has a Serial Number of its own ([MS-FSSHTTPB] 2.2.1.12.2), and SharePoint sent in
+    the answer's Storage Index only the mappings the client's knowledge lacked. The Storage Manifest mapping had not
+    changed, so it was not among them.
+  - The client took that Storage Index for the whole. OfficeHost sends the whole Storage Index in every answer
+    (`CellSync.Query`), so its tests had passed.
+- **The client now:**
+  - merges an answer's Storage Index into the one it holds, by what each mapping maps: the Storage Manifest, a cell, a
+    revision. The answer's mapping replaces the held one. An answer cannot say that a mapping is gone, so the client
+    keeps only the revisions its cells reach (`CellStorage.WithChanges`);
+  - queries before each save what changed since its last query, from the storage and knowledge of that query, never
+    from its copy of a put. Its own last save comes in that answer as the server keeps it, whatever the server made of
+    it, and the put is against that;
+  - compares the file it read (a SHA-256) with the one it last opened or saved. When they differ, another client saved
+    since, or the server changed the file: the save is a `CoherencyFailure` with no `ErrorCode`, and puts nothing until
+    an open. The file of a put whose answer was lost counts as the client's.
+  - A save by another between the query and the put is left to the server's coherency check.
+  - The query costs a round trip per save, and brings back the chunks of the client's own last save.
+- **The tests** (`CellStorageClientTests`, `SharePoint_*`) go through `SharePointCells`, between the client and
+  OfficeHost's desktop site. It answers as SharePoint did here:
+  - it leaves out of an answer's Storage Index the mappings the client's knowledge has;
+  - once a save with `Coalesce` is applied, it replaces the revision with one of its own, of the same bytes, with none
+    of the put's data elements;
+  - it refuses with Cell error 16 a put that reaches a data element neither its package nor the server has, before
+    coherency is checked.
+  - With 0.12.0's client, these tests give SharePoint's two errors, word for word.
+- **Not checked on SharePoint:** the lab (docs/sharepoint-lab.md, SharePoint SE) was not reachable on 2026-12-09, so
+  the fix is checked against the double only. These are its guesses at SharePoint:
+  - how SharePoint coalesces;
+  - whether it checks the references of the expected Storage Index before coherency;
+  - whether SharePoint changes the bytes of a file on save, as by property demotion, which the client would take for
+    another's save.
 
 
 ## PowerPoint

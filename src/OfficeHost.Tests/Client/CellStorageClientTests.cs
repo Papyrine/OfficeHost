@@ -59,7 +59,7 @@ public class CellStorageClientTests
         await Assert.That(client.IsOpen).IsTrue();
         await Assert.That(await client.SaveAsync(Zip("edited"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("edited"))).IsTrue();
-        // against the Storage Index of the save, without opening again; and the same bytes again
+        // against the server's revision of the save, which the client queries first; and the same bytes again, not put
         await Assert.That(await client.SaveAsync(Zip("edited twice"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
         await Assert.That(await client.SaveAsync(Zip("edited twice"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("edited twice"))).IsTrue();
@@ -102,11 +102,13 @@ public class CellStorageClientTests
         var join = await client.JoinAsync(TimeSpan.FromMinutes(30));
         var editable = join.Succeeded && join.CoauthStatus == CoauthStatus.Alone;
 
-        // the file, and the Storage Index the saves are against
+        // the file, which the next save is against
         var bytes = await client.OpenAsync();
 
-        // Saved; CoherencyFailure when another saved since the open (open again); Lapsed when the
-        // client no longer holds the lock (join again); Failed, with the ErrorCode and ErrorMessage
+        // Saved; CoherencyFailure when another saved since the open or the last save (open again);
+        // Lapsed when the client no longer holds the lock (join again); Failed, with the ErrorCode
+        // and ErrorMessage. Each save queries the server's file first, its last save as the server
+        // keeps it, and is against that
         var save = await client.SaveAsync(edited);
 
         // within the timeout of the join; Lapsed once it passed, without taking the lock again
@@ -157,8 +159,8 @@ public class CellStorageClientTests
     }
 
     /// <summary>
-    /// Another client saving after the open makes the save a coherency failure, which saves nothing; opened again, the
-    /// client saves.
+    /// Another client saving after the open makes the save a coherency failure, found by the query before the put, which
+    /// is not sent; opened again, the client saves.
     /// </summary>
     [Test]
     public async Task OtherSavedFirst_CoherencyFailure()
@@ -176,8 +178,8 @@ public class CellStorageClientTests
 
         var save = await alice.SaveAsync(Zip("alice"));
         await Assert.That(save.Outcome).IsEqualTo(SaveOutcome.CoherencyFailure);
-        await Assert.That(save.ErrorCode).IsEqualTo("CellRequestFail");
-        await Assert.That(save.ErrorMessage).IsEqualTo("Cell error 12 (CoherencyFailure)");
+        await Assert.That(save.ErrorCode).IsNull();
+        await Assert.That(save.ErrorMessage).IsEqualTo($"http://localhost/fsshttp/{token}/doc.docx changed since the client opened or last saved it: open it again");
         await Assert.That((await FileOf(host)).SameAs(Zip("bob"))).IsTrue();
         // still refused until opened again
         await Assert.That((await alice.SaveAsync(Zip("alice"))).Outcome).IsEqualTo(SaveOutcome.CoherencyFailure);
@@ -185,6 +187,142 @@ public class CellStorageClientTests
         await Assert.That((await alice.OpenAsync()).SameAs(Zip("bob"))).IsTrue();
         await Assert.That((await alice.SaveAsync(Zip("alice"))).Outcome).IsEqualTo(SaveOutcome.Saved);
         await Assert.That((await FileOf(host)).SameAs(Zip("alice"))).IsTrue();
+    }
+
+    /// <summary>
+    /// Another client saving between the query of a save and its put: the server refuses the put with a coherency
+    /// failure, and the file stays the other's.
+    /// </summary>
+    [Test]
+    public async Task OtherSavedBeforePut_CoherencyFailure()
+    {
+        var (host, fileId, token) = await Start();
+        await using var _ = host;
+        var bob = Client(host, await host.Token(TestServerHost.Access(fileId, userId: "bob")));
+        var hook = new PutHook(host.CreateHandler());
+        using var http = new HttpClient(hook);
+        var alice = SiteClient(http, token);
+        await alice.JoinAsync(timeout);
+        await bob.JoinAsync(timeout);
+        await alice.OpenAsync();
+        await bob.OpenAsync();
+        hook.Before = async () => await Assert.That((await bob.SaveAsync(Zip("bob"))).Outcome).IsEqualTo(SaveOutcome.Saved);
+
+        var save = await alice.SaveAsync(Zip("alice"));
+        await Assert.That(save).IsEqualTo(new SaveResult(SaveOutcome.CoherencyFailure, "CellRequestFail", "Cell error 12 (CoherencyFailure)"));
+        await Assert.That((await FileOf(host)).SameAs(Zip("bob"))).IsTrue();
+        await Assert.That((await alice.SaveAsync(Zip("alice"))).Outcome).IsEqualTo(SaveOutcome.CoherencyFailure);
+    }
+
+    /// <summary>
+    /// A save whose answer is lost after the server applied it throws; the next save finds the file of that save on the
+    /// server, takes it for the client's, and saves, where it would otherwise be a coherency failure.
+    /// </summary>
+    [Test]
+    public async Task AnswerLost_SavesAfter()
+    {
+        var (host, _, token) = await Start();
+        await using var _ = host;
+        var hook = new PutHook(host.CreateHandler());
+        using var http = new HttpClient(hook);
+        var client = SiteClient(http, token);
+        await client.JoinAsync(timeout);
+        await client.OpenAsync();
+
+        hook.LoseAnswer = true;
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.SaveAsync(Zip("lost")));
+        await Assert.That((await FileOf(host)).SameAs(Zip("lost"))).IsTrue();
+        await Assert.That(await client.SaveAsync(Zip("after"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("after"))).IsTrue();
+        await Assert.That(await client.SaveAsync(Zip("after again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("after again"))).IsTrue();
+    }
+
+    /// <summary>
+    /// A client of the site of a token through a handler of the test's own.
+    /// </summary>
+    static CellStorageClient SiteClient(HttpClient http, string token) =>
+        new(http, $"http://localhost/fsshttp/{token}/_vti_bin/cellstorage.svc/CellStorageService", $"http://localhost/fsshttp/{token}/doc.docx");
+
+    /// <summary>
+    /// Saves twice against a server that keeps a save its own way, as SharePoint Server 2016 does
+    /// (<see cref="SharePointCells"/>): each save is against the server's revision of the one before, which the client
+    /// queries first, not against its copy of what it sent, which SharePoint refused with Cell error 16 (referenced data
+    /// element not found). Opened again, by the client or another, the file is the one saved.
+    /// </summary>
+    [Test]
+    public async Task SharePoint_SaveTwice()
+    {
+        var (host, fileId, token) = await Start();
+        await using var _ = host;
+        using var http = new HttpClient(new SharePointCells(host, fileId));
+        var client = SiteClient(http, token);
+        await client.JoinAsync(timeout);
+        await Assert.That((await client.OpenAsync()).SameAs(Zip("start"))).IsTrue();
+
+        await Assert.That(await client.SaveAsync(Zip("first"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("second"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("second"))).IsTrue();
+        await Assert.That(await client.SaveAsync(Zip("third"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("third"))).IsTrue();
+        await Assert.That((await client.OpenAsync()).SameAs(Zip("third"))).IsTrue();
+        using var other = new HttpClient(new SharePointCells(host, fileId));
+        await Assert.That((await SiteClient(other, token).OpenAsync()).SameAs(Zip("third"))).IsTrue();
+    }
+
+    /// <summary>
+    /// Opens again after a save, against a server that answers as SharePoint Server 2016: the Storage Index of the answer
+    /// has only the mappings that changed, the Storage Manifest mapping not among them, and the client merges them into
+    /// the Storage Index it holds rather than taking it for the whole. Then saves against what it read.
+    /// </summary>
+    [Test]
+    public async Task SharePoint_OpenAfterSave()
+    {
+        var (host, fileId, token) = await Start();
+        await using var _ = host;
+        using var http = new HttpClient(new SharePointCells(host, fileId));
+        var client = SiteClient(http, token);
+        await client.JoinAsync(timeout);
+        await client.OpenAsync();
+        await Assert.That((await client.SaveAsync(Zip("saved"))).Outcome).IsEqualTo(SaveOutcome.Saved);
+
+        await Assert.That((await client.OpenAsync()).SameAs(Zip("saved"))).IsTrue();
+        await Assert.That((await client.OpenAsync()).SameAs(Zip("saved"))).IsTrue();
+        await Assert.That((await client.SaveAsync(Zip("saved again"))).Outcome).IsEqualTo(SaveOutcome.Saved);
+        await Assert.That((await FileOf(host)).SameAs(Zip("saved again"))).IsTrue();
+    }
+
+    /// <summary>
+    /// Another client saving after the client's save, against a server that answers as SharePoint Server 2016: the
+    /// client's next save finds by its query that the file is not the one it saved, and is a coherency failure that puts
+    /// nothing, rather than a save over the other's (or Cell error 16, against its copy of what it sent). Opened again,
+    /// it has the other's file, and saves.
+    /// </summary>
+    [Test]
+    public async Task SharePoint_OtherSavedBetween_CoherencyFailure()
+    {
+        var (host, fileId, token) = await Start();
+        await using var _ = host;
+        using var aliceHttp = new HttpClient(new SharePointCells(host, fileId));
+        using var bobHttp = new HttpClient(new SharePointCells(host, fileId));
+        var alice = SiteClient(aliceHttp, token);
+        var bob = SiteClient(bobHttp, await host.Token(TestServerHost.Access(fileId, userId: "bob")));
+        await alice.JoinAsync(timeout);
+        await bob.JoinAsync(timeout);
+        await alice.OpenAsync();
+        await Assert.That((await alice.SaveAsync(Zip("alice"))).Outcome).IsEqualTo(SaveOutcome.Saved);
+        await Assert.That((await bob.OpenAsync()).SameAs(Zip("alice"))).IsTrue();
+        await Assert.That((await bob.SaveAsync(Zip("bob"))).Outcome).IsEqualTo(SaveOutcome.Saved);
+
+        var save = await alice.SaveAsync(Zip("alice again"));
+        await Assert.That(save.Outcome).IsEqualTo(SaveOutcome.CoherencyFailure);
+        await Assert.That(save.ErrorCode).IsNull();
+        await Assert.That((await FileOf(host)).SameAs(Zip("bob"))).IsTrue();
+        await Assert.That((await alice.SaveAsync(Zip("alice again"))).Outcome).IsEqualTo(SaveOutcome.CoherencyFailure);
+
+        await Assert.That((await alice.OpenAsync()).SameAs(Zip("bob"))).IsTrue();
+        await Assert.That((await alice.SaveAsync(Zip("alice again"))).Outcome).IsEqualTo(SaveOutcome.Saved);
+        await Assert.That((await FileOf(host)).SameAs(Zip("alice again"))).IsTrue();
     }
 
     /// <summary>
@@ -422,6 +560,40 @@ public class CellStorageClientTests
         await Assert.That(status.Lock).IsNull();
         var open = await Assert.ThrowsAsync<CellStorageException>(() => client.OpenAsync());
         await Assert.That(open!.ErrorCode).IsEqualTo("FileNotExistsOrCannotBeCreated");
+    }
+
+    /// <summary>
+    /// For the next save (a Cell sub-request with <c>Coalesce</c>), once: runs <see cref="Before"/> before sending it on,
+    /// and with <see cref="LoseAnswer"/>, throws once the server answered, as a connection lost.
+    /// </summary>
+    sealed class PutHook(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public Func<Task>? Before;
+        public bool LoseAnswer;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
+        {
+            if (!Encoding.UTF8.GetString(await request.Content!.ReadAsByteArrayAsync(cancel)).Contains("Coalesce=\"true\""))
+            {
+                return await base.SendAsync(request, cancel);
+            }
+
+            if (Before is { } before)
+            {
+                Before = null;
+                await before();
+            }
+
+            var response = await base.SendAsync(request, cancel);
+            if (LoseAnswer)
+            {
+                LoseAnswer = false;
+                response.Dispose();
+                throw new HttpRequestException("The connection was lost");
+            }
+
+            return response;
+        }
     }
 
     sealed class Answering(Func<HttpResponseMessage> answer) : HttpMessageHandler

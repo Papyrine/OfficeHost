@@ -14,6 +14,126 @@ record CellStorage(IReadOnlyDictionary<ExtendedGuid, DataElement> Elements, Exte
     public CellStorage With(IEnumerable<DataElement> added, ExtendedGuid storageIndexId) =>
         new(new Dictionary<ExtendedGuid, DataElement>(Elements).With(added), storageIndexId);
 
+    /// <summary>
+    /// The storage with the data elements of a Query Changes answer ([MS-FSSHTTPB] 3.1.4.2) added, as a client holds
+    /// them. Each mapping of a Storage Index has a Serial Number of its own (2.2.1.12.2), and SharePoint sends in the
+    /// Storage Index of an answer only the mappings the client's knowledge lacks (docs/fsshttp-notes.md): those are merged
+    /// into the Storage Index the storage has, by what they map (the Storage Manifest, a cell, a revision), the answer's
+    /// replacing the storage's, and the merged Storage Index, under the identifier the answer names, is the root. As an
+    /// answer cannot say that a mapping is gone, the merged Storage Index keeps only the revisions its cells reach, and
+    /// the storage what the Storage Index reaches. A null identifier, as a partial answer names, adds the data elements
+    /// and keeps the root.
+    /// </summary>
+    public CellStorage WithChanges(IReadOnlyCollection<DataElement> elements, ExtendedGuid storageIndexId)
+    {
+        if (storageIndexId.IsNull)
+        {
+            return With(elements, StorageIndexId);
+        }
+
+        var answer = elements.OfType<StorageIndex>().LastOrDefault(_ => _.Id == storageIndexId);
+        if (answer == null)
+        {
+            // named but not sent: the client has it
+            return With(elements, storageIndexId);
+        }
+
+        var entries = answer.Entries;
+        if (Elements.TryGetValue(StorageIndexId, out var element) &&
+            element is StorageIndex held)
+        {
+            entries = Merge(held.Entries, answer.Entries);
+        }
+
+        return With([.. elements, answer with { Entries = entries }], storageIndexId)
+            .WithReachedRevisions()
+            .Prune();
+    }
+
+    /// <summary>
+    /// The mappings of a Storage Index with those of a later one: the later replaces a mapping of the same key in its
+    /// place, and adds the others after.
+    /// </summary>
+    static List<StorageIndexEntry> Merge(IReadOnlyList<StorageIndexEntry> held, IReadOnlyList<StorageIndexEntry> later)
+    {
+        var latest = new Dictionary<object, StorageIndexEntry>();
+        foreach (var entry in later)
+        {
+            latest[Key(entry)] = entry;
+        }
+
+        var keys = new HashSet<object>();
+        var merged = new List<StorageIndexEntry>();
+        foreach (var entry in held.Concat(later))
+        {
+            var key = Key(entry);
+            if (keys.Add(key))
+            {
+                merged.Add(latest.GetValueOrDefault(key, entry));
+            }
+        }
+
+        return merged;
+    }
+
+    /// <summary>
+    /// What a mapping maps: the Storage Manifest, a cell, or a revision.
+    /// </summary>
+    static object Key(StorageIndexEntry entry) =>
+        entry switch
+        {
+            StorageIndexCellMapping cell => cell.Cell,
+            StorageIndexRevisionMapping revision => revision.Revision,
+            _ => typeof(StorageIndexManifestMapping)
+        };
+
+    /// <summary>
+    /// The storage without the revision mappings that the cells of its Storage Index do not reach, through their current
+    /// revisions and the base revisions of those. Unchanged when a manifest on the way is missing.
+    /// </summary>
+    CellStorage WithReachedRevisions()
+    {
+        var index = StorageIndex;
+        var mappings = RevisionMappings();
+        var reached = new HashSet<ExtendedGuid>();
+        foreach (var cell in index.Entries.OfType<StorageIndexCellMapping>())
+        {
+            if (cell.MappingId.IsNull)
+            {
+                continue;
+            }
+
+            if (!Elements.TryGetValue(cell.MappingId, out var element) ||
+                element is not CellManifest manifest)
+            {
+                return this;
+            }
+
+            var revision = manifest.CurrentRevision;
+            while (!revision.IsNull && reached.Add(revision))
+            {
+                if (!mappings.TryGetValue(revision, out var manifestId) ||
+                    !Elements.TryGetValue(manifestId, out var revisionElement) ||
+                    revisionElement is not RevisionManifest revisionManifest)
+                {
+                    return this;
+                }
+
+                revision = revisionManifest.BaseRevisionId;
+            }
+        }
+
+        var entries = index.Entries
+            .Where(_ => _ is not StorageIndexRevisionMapping mapping || reached.Contains(mapping.Revision))
+            .ToList();
+        if (entries.Count == index.Entries.Count)
+        {
+            return this;
+        }
+
+        return With([index with { Entries = entries }], StorageIndexId);
+    }
+
     public StorageIndex StorageIndex => Get<StorageIndex>(StorageIndexId);
 
     public T Get<T>(ExtendedGuid id)

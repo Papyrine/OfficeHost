@@ -829,6 +829,46 @@ public class FileCellTests
         await Assert.That(pruned.Elements.Count).IsEqualTo(elements.Count);
     }
 
+    /// <summary>
+    /// The data elements of Query Changes answers, as a client keeps them: the mappings of an answer's Storage Index,
+    /// which SharePoint limits to those the client's knowledge lacks, are merged into the Storage Index held, by what
+    /// they map; the revision no cell reaches goes, with what only it reached. A partial answer, which names no Storage
+    /// Index, keeps the one held. A whole Storage Index, as OfficeHost sends, gives the same.
+    /// </summary>
+    [Test]
+    public async Task CellStorage_WithChanges()
+    {
+        var ids = Ids();
+        var large = Zips.Random(10_000, 9);
+        var before = Zips.Create(("a.txt", Zips.Text("a")), ("large.bin", large));
+        var after = Zips.Create(("a.txt", Zips.Text("A")), ("large.bin", large));
+        var held = FileCell.Write(before, null, ids, ChunkingOptions.Default).Storage;
+        var server = FileCell.Write(after, held, ids, ChunkingOptions.Default);
+        // the Storage Index of the next revision, without the Storage Manifest mapping, which did not change
+        var index = server.Added.OfType<StorageIndex>().Single();
+        var changed = index with
+        {
+            Entries = index.Entries.Where(_ => _ is not StorageIndexManifestMapping).ToList()
+        };
+        List<DataElement> answer = [.. server.Added.Where(_ => _ is not StorageIndex), changed];
+
+        var partial = held.WithChanges(answer.OfType<ObjectGroup>().ToList(), ExtendedGuid.Null);
+        await Assert.That(partial.StorageIndexId).IsEqualTo(held.StorageIndexId);
+        await AssertBytes(FileCell.Read(partial).Root.ToArray(), before);
+
+        var merged = partial.WithChanges(answer, changed.Id);
+        await AssertBytes(FileCell.Read(merged).Root.ToArray(), after);
+        await Assert.That(merged.StorageIndex.Entries).IsEquivalentTo(index.Entries);
+        await Assert.That(merged.StorageIndex.Entries[0]).IsTypeOf<StorageIndexManifestMapping>();
+        await Assert.That(merged.Elements.Keys).IsEquivalentTo(server.Storage.Elements.Keys);
+        // the client's copy without the Storage Index mappings it held is not a file stream
+        await Assert.That(() => FileCell.Read(held.With(answer, changed.Id))).Throws<FssHttpDException>();
+
+        var whole = held.WithChanges(server.Added, index.Id);
+        await Assert.That(whole.StorageIndex.Entries).IsEquivalentTo(index.Entries);
+        await Assert.That(whole.Elements.Keys).IsEquivalentTo(server.Storage.Elements.Keys);
+    }
+
     [Test]
     public async Task IdAllocator_Values()
     {
