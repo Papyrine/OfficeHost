@@ -99,7 +99,8 @@ public class EditorTests
             }
 
             await Assert.That(saved).Contains(text);
-            await Assert.That(server.Requests).Contains($"POST /wopi/files/{fileId}/contents 200");
+            // the request is logged once it is served, which is after the file is written
+            await server.WaitForRequest($"POST /wopi/files/{fileId}/contents 200", TimeSpan.FromSeconds(30), cancel);
         }
         catch
         {
