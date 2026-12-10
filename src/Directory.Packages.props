@@ -22,5 +22,6 @@
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="8.0.0" />
     <!-- Pins the transitive package of Microsoft.Data.SqlClient past known vulnerabilities. -->
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
   </ItemGroup>
 </Project>
