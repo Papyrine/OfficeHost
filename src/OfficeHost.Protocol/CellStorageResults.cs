@@ -15,12 +15,21 @@ public record CellStorageResult(string ErrorCode, string? ErrorMessage)
 /// <summary>
 /// The answer to a join of the shared lock (Coauth JoinCoauthoring, [MS-FSSHTTP] 2.3.3.4).
 /// </summary>
-/// <param name="LockType">The lock the client now has: <see cref="CellLockType.SchemaLock"/>, the shared lock.</param>
+/// <param name="LockType">The lock the client now has: <see cref="CellLockType.SchemaLock"/>, the shared lock;
+/// <see cref="CellLockType.None"/> when the server gave none, even with <c>Success</c>.</param>
 /// <param name="CoauthStatus">Whether the client is alone in the session, or others (Word, Office for the web) are in
 /// it too.</param>
 /// <param name="TransitionId">The TransitionID of the session, which SharePoint sets to the document's ResourceID.</param>
 public sealed record JoinResult(string ErrorCode, string? ErrorMessage, CellLockType LockType, CoauthStatus CoauthStatus, string? TransitionId) :
-    CellStorageResult(ErrorCode, ErrorMessage);
+    CellStorageResult(ErrorCode, ErrorMessage)
+{
+    /// <summary>
+    /// Whether the client holds the lock now: the join succeeded and the server gave it a lock. SharePoint Server 2016
+    /// answers <c>Success</c> with <c>LockType</c> <c>None</c> to the joins of a client it dropped from the session,
+    /// and the client holds nothing (<see cref="CellStorageClient.HoldsLock"/> is false).
+    /// </summary>
+    public bool Locked => Succeeded && LockType != CellLockType.None;
+}
 
 /// <summary>
 /// The answer to <see cref="CellStorageClient.StatusAsync"/>: who is in the session (Coauth GetCoauthoringStatus), and
@@ -99,8 +108,8 @@ public enum RefreshOutcome
 
     /// <summary>
     /// The client no longer holds the lock: it has not joined, it exited, the timeout of its join passed since its
-    /// last join or refresh, or the server answered that another lock holds the document. Nothing was refreshed: join
-    /// again.
+    /// last join or refresh, the server answered that another lock holds the document, or it answered <c>Success</c>
+    /// naming no lock (the ErrorCode is then <c>Success</c>). Nothing was refreshed: join again.
     /// </summary>
     Lapsed,
 

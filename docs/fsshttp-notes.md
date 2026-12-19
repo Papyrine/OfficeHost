@@ -428,6 +428,15 @@ checking the document out.
   (`SPFileLockException`), for the user who holds it as for the others. So an editor under the shared lock saves
   through the cell storage service, as Word does: a Put Changes of the whole file against the Storage Index it opened
   with (next section).
+- **Refreshed too often, a client is dropped** (2026-12-19): a browser editor refreshing a 60-second lock every 20
+  seconds had each `RefreshCoauthoring` answered `Success`, `CoauthStatus="Alone"`, `LockType="SchemaLock"` for some
+  two minutes after its join. From then on SharePoint answered `Success` with `CoauthStatus="None"` and
+  `LockType="None"`, did not move the lock's expiry, and the lock ran out under the editor. A 120-second lock
+  refreshed every 20 seconds was dropped at the same time; a 60-second lock refreshed every 40 seconds was kept over
+  five minutes. Once dropped, every `JoinCoauthoring` with the same ClientID was answered the same way, taking no
+  lock. Whether a new ClientID can join again was not tried. `CellStorageClient` takes such an answer for no lock:
+  the join is not `Locked`, the refresh is `Lapsed`, and nothing is saved until a join gives the lock
+  (`CellStorageClientTests.Dropped_Lapsed`).
 
 ### A browser page saves again
 

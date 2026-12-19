@@ -560,9 +560,10 @@ The [OfficeHost.Protocol](https://www.nuget.org/packages/OfficeHost.Protocol/) p
 var client = new CellStorageClient(http, serviceUrl, documentUrl);
 
 // the shared lock of Word and Office for the web: not Alone when they edit the document too, and
-// FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it
+// FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it.
+// Locked, not only Succeeded: SharePoint can answer Success giving no lock
 var join = await client.JoinAsync(TimeSpan.FromMinutes(30));
-var editable = join.Succeeded && join.CoauthStatus == CoauthStatus.Alone;
+var editable = join.Locked && join.CoauthStatus == CoauthStatus.Alone;
 
 // the file, which the next save is against
 var bytes = await client.OpenAsync();
@@ -573,7 +574,8 @@ var bytes = await client.OpenAsync();
 // keeps it, and is against that
 var save = await client.SaveAsync(edited);
 
-// within the timeout of the join; Lapsed once it passed, without taking the lock again
+// within the timeout of the join; Lapsed once it passed, without taking the lock again, or
+// when the server answers with no lock
 var refresh = await client.RefreshAsync();
 
 // as the page goes away, for fetch with keepalive: POST exit.Body to exit.Url with exit.Headers
@@ -582,10 +584,10 @@ var exit = client.ExitRequest();
 // or, while the page is there
 await client.ExitAsync();
 ```
-<sup><a href='/src/OfficeHost.Tests/Client/CellStorageClientTests.cs#L95-L122' title='Snippet source file'>snippet source</a> | <a href='#snippet-CellStorageClient' title='Start of snippet'>anchor</a></sup>
+<sup><a href='/src/OfficeHost.Tests/Client/CellStorageClientTests.cs#L95-L124' title='Snippet source file'>snippet source</a> | <a href='#snippet-CellStorageClient' title='Start of snippet'>anchor</a></sup>
 <!-- endSnippet -->
 
-* **The lock:** `JoinAsync` (Coauth `JoinCoauthoring`), `RefreshAsync`, `StatusAsync` (`GetCoauthoringStatus` and `LockStatus`: who is in the session, and who holds the lock) and `ExitAsync`, under Word's SchemaLockID and a ClientID of the client's own. Whether the client holds the lock is measured on its own clock (`HoldsLock`, `LockExpires`, an optional `TimeProvider`): the server would take a lapsed lock again as a join, hiding that others could have taken and saved the document meanwhile, so a lapsed lock is reported, not refreshed.
+* **The lock:** `JoinAsync` (Coauth `JoinCoauthoring`), `RefreshAsync`, `StatusAsync` (`GetCoauthoringStatus` and `LockStatus`: who is in the session, and who holds the lock) and `ExitAsync`, under Word's SchemaLockID and a ClientID of the client's own. Whether the client holds the lock is measured on its own clock (`HoldsLock`, `LockExpires`, an optional `TimeProvider`): the server would take a lapsed lock again as a join, hiding that others could have taken and saved the document meanwhile, so a lapsed lock is reported, not refreshed. A join or refresh answered `Success` that names no lock (`LockType` `None`, as SharePoint Server 2016 answers a client it dropped from the session) holds nothing: the join is not `Locked`, the refresh is `Lapsed`.
 * **The document:** `OpenAsync` queries the content (Query Changes), again after each partial answer, as Word does for a large file, and keeps the data elements, the knowledge and the Storage Index. Opened again, it is sent what changed since: SharePoint then sends a Storage Index with only the mappings the client's knowledge lacks, which the client merges into the one it holds, mapping by mapping. `SaveAsync` puts the whole file as the next revision (Put Changes, `Coalesce`, `CoauthVersioning`, `GetFileProps`, `BypassLockID`, `SchemaLockID`) expecting the server to have the Storage Index the client holds. Unchanged chunks are not sent again, nor a file the server already has.
 * **After a save:** SharePoint keeps a save its own way, in a revision of its own, so a second save against the client's copy of what it sent is refused. Each save first queries what changed since the client's last query, its own last save among it, and puts against that. When the file on the server is not the one the client opened or last saved, another client saved since (or the server changed the file): the save is a `CoherencyFailure` with no `ErrorCode`, and puts nothing until `OpenAsync` reads the server's file. So a caller needs no read-back of its own after a save. A save by another between that query and the put is refused by the server's own coherency check. When the answer to a save is lost (the save throws), the next save takes the file of that save on the server for the client's.
 * **The answers** are small result types (`JoinResult`, `RefreshResult`, `CoauthStatusResult`, `SaveResult`, `CellStorageResult`), with the server's `ErrorCode` and `ErrorMessage`. An answer that is not a cell storage answer (an HTTP error, SharePoint's error page) throws `CellStorageException`.
@@ -661,7 +663,7 @@ For desktop Office (`FssHttp/`):
 
 For the cell storage client (`Client/`):
 
-* `CellStorageClientTests`: `CellStorageClient` against the desktop sites: the shared lock, opening and saving, coherency failures, a lock that lapsed, the exit as plain values.
+* `CellStorageClientTests`: `CellStorageClient` against the desktop sites: the shared lock, opening and saving, coherency failures, a lock that lapsed or that the server dropped, the exit as plain values.
 * `MtomTests`: its MTOM writer and reader, on answers as SharePoint and OfficeHost write them.
 
 And for both:

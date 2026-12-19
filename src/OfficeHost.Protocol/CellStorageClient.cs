@@ -145,7 +145,8 @@ public sealed class CellStorageClient
 
     /// <summary>
     /// Joins the shared lock (Coauth JoinCoauthoring, [MS-FSSHTTP] 3.1.4.3.1), for <paramref name="timeout"/> unless
-    /// refreshed. Not <see cref="CoauthStatus.Alone"/> means that others are editing the document.
+    /// refreshed. Not <see cref="CoauthStatus.Alone"/> means that others are editing the document. The client holds the
+    /// lock when <see cref="JoinResult.Locked"/>: a join can succeed with no lock given.
     /// </summary>
     /// <param name="timeout">How long the lock lasts without a refresh: SharePoint takes 60 seconds to 120000
     /// (excluded).</param>
@@ -155,7 +156,9 @@ public sealed class CellStorageClient
         var seconds = Seconds(timeout);
         var sent = time.GetUtcNow();
         var result = await SendOne(new(), Coauth("JoinCoauthoring", seconds), cancel);
-        if (result.Succeeded)
+        var lockType = LockTypeOf(result.Attribute("LockType"));
+        if (result.Succeeded &&
+            lockType != CellLockType.None)
         {
             lockTimeout = TimeSpan.FromSeconds(seconds);
             lockExpires = sent + lockTimeout.Value;
@@ -168,7 +171,7 @@ public sealed class CellStorageClient
         return new(
             result.ErrorCode,
             result.ErrorMessage,
-            LockTypeOf(result.Attribute("LockType")),
+            lockType,
             StatusOf(result.Attribute("CoauthStatus")),
             result.Attribute("TransitionID"));
     }
@@ -177,7 +180,8 @@ public sealed class CellStorageClient
     /// Refreshes the shared lock for the timeout of the join (Coauth RefreshCoauthoring, [MS-FSSHTTP] 3.1.4.3.3). A
     /// lock that lapsed is not refreshed, as the server would take it again as a join, hiding that others could have
     /// taken and saved the document meanwhile: the answer is <see cref="RefreshOutcome.Lapsed"/>, and the caller joins
-    /// again.
+    /// again. So is a refresh the server answers <c>Success</c> naming no lock (<c>LockType</c> <c>None</c>), as
+    /// SharePoint Server 2016 answers a client it dropped from the session: it did not refresh the lock.
     /// </summary>
     /// <exception cref="CellStorageException">The service did not answer as one.</exception>
     public async Task<RefreshResult> RefreshAsync(Cancel cancel = default)
@@ -192,13 +196,15 @@ public sealed class CellStorageClient
         var sent = time.GetUtcNow();
         var result = await SendOne(new(), Coauth("RefreshCoauthoring", (int) timeout.TotalSeconds), cancel);
         var status = StatusOf(result.Attribute("CoauthStatus"));
-        if (result.Succeeded)
+        if (result.Succeeded &&
+            LockTypeOf(result.Attribute("LockType")) != CellLockType.None)
         {
             lockExpires = sent + timeout;
             return new(RefreshOutcome.Refreshed, status, result.ErrorCode, result.ErrorMessage);
         }
 
-        if (lapsedErrorCodes.Contains(result.ErrorCode))
+        if (result.Succeeded ||
+            lapsedErrorCodes.Contains(result.ErrorCode))
         {
             lockTimeout = null;
             return new(RefreshOutcome.Lapsed, status, result.ErrorCode, result.ErrorMessage);

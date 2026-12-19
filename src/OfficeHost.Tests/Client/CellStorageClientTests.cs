@@ -98,9 +98,10 @@ public class CellStorageClientTests
         var client = new CellStorageClient(http, serviceUrl, documentUrl);
 
         // the shared lock of Word and Office for the web: not Alone when they edit the document too, and
-        // FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it
+        // FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it.
+        // Locked, not only Succeeded: SharePoint can answer Success giving no lock
         var join = await client.JoinAsync(TimeSpan.FromMinutes(30));
-        var editable = join.Succeeded && join.CoauthStatus == CoauthStatus.Alone;
+        var editable = join.Locked && join.CoauthStatus == CoauthStatus.Alone;
 
         // the file, which the next save is against
         var bytes = await client.OpenAsync();
@@ -111,7 +112,8 @@ public class CellStorageClientTests
         // keeps it, and is against that
         var save = await client.SaveAsync(edited);
 
-        // within the timeout of the join; Lapsed once it passed, without taking the lock again
+        // within the timeout of the join; Lapsed once it passed, without taking the lock again, or
+        // when the server answers with no lock
         var refresh = await client.RefreshAsync();
 
         // as the page goes away, for fetch with keepalive: POST exit.Body to exit.Url with exit.Headers
@@ -414,6 +416,46 @@ public class CellStorageClientTests
     }
 
     /// <summary>
+    /// A client SharePoint Server 2016 dropped from the session: it answers the client's refresh, and its joins after,
+    /// <c>Success</c> with <c>LockType</c> and <c>CoauthStatus</c> <c>None</c>, and refreshes nothing
+    /// (docs/fsshttp-notes.md). The refresh is lapsed, the join not locked, and a save is not sent, though the server
+    /// here would take it. Once a join gives the lock again, the client saves.
+    /// </summary>
+    [Test]
+    public async Task Dropped_Lapsed()
+    {
+        var (host, _, token) = await Start();
+        await using var _ = host;
+        var handler = new Dropping(host.CreateHandler());
+        using var http = new HttpClient(handler);
+        var client = new CellStorageClient(http, $"http://localhost/fsshttp/{token}/_vti_bin/cellstorage.svc/CellStorageService", $"http://localhost/fsshttp/{token}/doc.docx");
+        await Assert.That((await client.JoinAsync(timeout)).Locked).IsTrue();
+        await client.OpenAsync();
+        await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Refreshed);
+
+        handler.Dropped = true;
+        var refresh = await client.RefreshAsync();
+        await Assert.That(refresh).IsEqualTo(new RefreshResult(RefreshOutcome.Lapsed, CoauthStatus.None, "Success"));
+        await Assert.That(client.HoldsLock).IsFalse();
+        await Assert.That(client.LockExpires).IsNull();
+        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+
+        var join = await client.JoinAsync(timeout);
+        await Assert.That(join.Succeeded).IsTrue();
+        await Assert.That(join.LockType).IsEqualTo(CellLockType.None);
+        await Assert.That(join.Locked).IsFalse();
+        await Assert.That(client.HoldsLock).IsFalse();
+        await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Lapsed);
+        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
+
+        handler.Dropped = false;
+        await Assert.That((await client.JoinAsync(timeout)).Locked).IsTrue();
+        await Assert.That(await client.SaveAsync(Zip("joined again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("joined again"))).IsTrue();
+    }
+
+    /// <summary>
     /// The exit as plain values, posted as a browser's <c>fetch</c> would post them as the page goes away: the session
     /// ends, and the lock with it.
     /// </summary>
@@ -593,6 +635,32 @@ public class CellStorageClientTests
             }
 
             return response;
+        }
+    }
+
+    /// <summary>
+    /// Sends through another client; while <see cref="Dropped"/>, answers a join or refresh of the shared lock itself,
+    /// sending nothing on, as SharePoint Server 2016 answers a client it dropped from the session.
+    /// </summary>
+    sealed class Dropping(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public bool Dropped;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
+        {
+            var body = Encoding.UTF8.GetString(await request.Content!.ReadAsByteArrayAsync(cancel));
+            var lockRequest = body.Contains("CoauthRequestType=\"JoinCoauthoring\"") ||
+                              body.Contains("CoauthRequestType=\"RefreshCoauthoring\"");
+            if (!Dropped ||
+                !lockRequest)
+            {
+                return await base.SendAsync(request, cancel);
+            }
+
+            return new(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><ResponseVersion Version="2" MinorVersion="3" xmlns="http://schemas.microsoft.com/sharepoint/soap/"/><ResponseCollection WebUrl="http://localhost" xmlns="http://schemas.microsoft.com/sharepoint/soap/"><Response Url="http://localhost/doc.docx" RequestToken="1" HealthScore="0"><SubResponse SubRequestToken="1" ErrorCode="Success" HResult="0"><SubResponseData LockType="None" CoauthStatus="None"/></SubResponse></Response></ResponseCollection></s:Body></s:Envelope>""", Encoding.UTF8, "text/xml")
+            };
         }
     }
 
