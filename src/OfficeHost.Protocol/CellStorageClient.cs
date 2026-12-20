@@ -522,7 +522,7 @@ public sealed class CellStorageClient
         SubRequest(
             "Coauth",
             "1",
-            new XElement(
+            new(
                 soap + "SubRequestData",
                 new XAttribute("CoauthRequestType", type),
                 new XAttribute("SchemaLockID", SchemaLockId),
@@ -544,7 +544,7 @@ public sealed class CellStorageClient
         return SubRequest(
             "Cell",
             "1",
-            new XElement(soap + "SubRequestData", attributes, new XAttribute("BinaryDataSize", fssHttpB.Length), binary));
+            new(soap + "SubRequestData", attributes, new XAttribute("BinaryDataSize", fssHttpB.Length), binary));
     }
 
     static XElement SubRequest(string type, string token, XElement? data = null)
@@ -670,9 +670,9 @@ public sealed class CellStorageClient
                 source = version;
             }
 
-            var errorCode = (string?) source?.Attribute("ErrorCode") ??
+            var errorCode = (string?) source.Attribute("ErrorCode") ??
                             throw new CellStorageException($"The cell storage service did not answer the sub-request {token}");
-            results.Add(new(errorCode, (string?) source?.Attribute("ErrorMessage"), new(soap + "SubResponseData"), null));
+            results.Add(new(errorCode, (string?) source.Attribute("ErrorMessage"), new(soap + "SubResponseData"), null));
         }
 
         return results;

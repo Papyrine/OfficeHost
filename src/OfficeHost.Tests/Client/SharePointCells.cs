@@ -158,7 +158,7 @@ sealed class SharePointCells(TestServerHost host, string fileId, SharePointLock 
         var fssHttpB = new FssHttpBResponse(
             [new FailedSubResponse(put.RequestId, RequestType.PutChanges, ResponseError.Cell(CellErrorCode.ReferencedDataElementNotFound))]);
         var answer = Envelope(
-            new XElement(
+            new(
                 soap + "SubResponse",
                 new XAttribute("SubRequestToken", token),
                 new XAttribute("ErrorCode", "CellRequestFail"),

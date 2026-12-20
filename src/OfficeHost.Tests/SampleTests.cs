@@ -42,15 +42,13 @@ public partial class SampleTests : IAsyncDisposable
 
     public SampleTests() =>
         factory = new WebApplicationFactory<Program>()
-            .WithWebHostBuilder(
-                builder =>
-                {
-                    builder.UseSetting("Sample:Files", folder.Path);
-                    builder.UseSetting("OfficeHost:DiscoveryUrls:0", discoveryUrl);
-                    builder.ConfigureTestServices(
-                        services => services.AddHttpClient(OfficeHostOptions.HttpClientName)
-                            .ConfigurePrimaryHttpMessageHandler(() => new DiscoveryHandler()));
-                });
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseSetting("Sample:Files", folder.Path);
+                builder.UseSetting("OfficeHost:DiscoveryUrls:0", discoveryUrl);
+                builder.ConfigureTestServices(_ => _.AddHttpClient(OfficeHostOptions.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => new DiscoveryHandler()));
+            });
 
     public async ValueTask DisposeAsync()
     {
@@ -223,7 +221,10 @@ public partial class SampleTests : IAsyncDisposable
     [Test]
     public async Task NewDocument_Browser()
     {
-        using var client = factory.CreateClient(new() { AllowAutoRedirect = false });
+        using var client = factory.CreateClient(new()
+        {
+            AllowAutoRedirect = false
+        });
         var location = await New(client, "xlsx", "browser");
         var fileId = factory.Services.GetRequiredService<FileSystemStorage>().GetFileId("Workbook 1.xlsx");
         await Assert.That(location).IsEqualTo($"/editnew/{Uri.EscapeDataString(fileId)}");
@@ -250,7 +251,10 @@ public partial class SampleTests : IAsyncDisposable
     [Test]
     public async Task NewDocument_Desktop()
     {
-        using var client = factory.CreateClient(new() { AllowAutoRedirect = false });
+        using var client = factory.CreateClient(new()
+        {
+            AllowAutoRedirect = false
+        });
         var location = await New(client, "docx", "desktop");
         var fileId = factory.Services.GetRequiredService<FileSystemStorage>().GetFileId("Document 1.docx");
         await Assert.That(location).IsEqualTo($"/desktop/{Uri.EscapeDataString(fileId)}");

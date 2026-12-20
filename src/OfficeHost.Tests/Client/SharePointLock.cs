@@ -95,7 +95,7 @@ sealed class SharePointLock(TestServerHost host, string fileId)
                     request,
                     new(),
                     SharePointCells.Envelope(
-                        new XElement(
+                        new(
                             soap + "SubResponse",
                             new XAttribute("SubRequestToken", token),
                             new XAttribute("ErrorCode", "Success"),

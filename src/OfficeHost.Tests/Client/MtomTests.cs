@@ -107,8 +107,13 @@ public class MtomTests
         var mtom = new MtomResponse();
         var binary = Zips.Random(2000, 4);
         var include = mtom.Include(binary);
-        var context = new DefaultHttpContext();
-        context.Response.Body = new MemoryStream();
+        var context = new DefaultHttpContext
+        {
+            Response =
+            {
+                Body = new MemoryStream()
+            }
+        };
         await mtom.Write(context.Response, Envelope(include), Cancel.None);
         var body = ((MemoryStream) context.Response.Body).ToArray();
         await Assert.That(body[0]).IsEqualTo((byte) '-');

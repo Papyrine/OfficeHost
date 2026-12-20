@@ -53,15 +53,15 @@ public class CellStorageClientTests
         var status = await client.StatusAsync();
         await Assert.That(status.Succeeded).IsTrue();
         await Assert.That(status.CoauthStatus).IsEqualTo(CoauthStatus.Alone);
-        await Assert.That(status.Lock).IsEqualTo(new CellLock(CellLockType.SchemaLock, "29358ec1-e813-4793-8e70-ed0344e7b73c", "Alice"));
+        await Assert.That(status.Lock).IsEqualTo(new(CellLockType.SchemaLock, "29358ec1-e813-4793-8e70-ed0344e7b73c", "Alice"));
 
         await Assert.That((await client.OpenAsync()).SameAs(Zip("start"))).IsTrue();
         await Assert.That(client.IsOpen).IsTrue();
-        await Assert.That(await client.SaveAsync(Zip("edited"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("edited"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("edited"))).IsTrue();
         // against the server's revision of the save, which the client queries first; and the same bytes again, not put
-        await Assert.That(await client.SaveAsync(Zip("edited twice"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
-        await Assert.That(await client.SaveAsync(Zip("edited twice"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("edited twice"))).IsEqualTo(new(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("edited twice"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("edited twice"))).IsTrue();
         await Assert.That((await client.OpenAsync()).SameAs(Zip("edited twice"))).IsTrue();
         await Assert.That((await Client(host, token).OpenAsync()).SameAs(Zip("edited twice"))).IsTrue();
@@ -73,9 +73,9 @@ public class CellStorageClientTests
         await Assert.That(await LockOf(host, fileId)).IsNull();
         var after = await Client(host, token).StatusAsync();
         await Assert.That(after.CoauthStatus).IsEqualTo(CoauthStatus.None);
-        await Assert.That(after.Lock).IsEqualTo(new CellLock(CellLockType.None, null, null));
+        await Assert.That(after.Lock).IsEqualTo(new(CellLockType.None, null, null));
         // and a save after the exit is not sent
-        await Assert.That(await client.SaveAsync(Zip("after the exit"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That(await client.SaveAsync(Zip("after the exit"))).IsEqualTo(new(SaveOutcome.Lapsed));
         await Assert.That((await FileOf(host)).SameAs(Zip("edited twice"))).IsTrue();
     }
 
@@ -101,7 +101,11 @@ public class CellStorageClientTests
         // FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it.
         // Locked, not only Succeeded: SharePoint can answer Success giving no lock
         var join = await client.JoinAsync(TimeSpan.FromMinutes(30));
-        var editable = join.Locked && join.CoauthStatus == CoauthStatus.Alone;
+        var editable = join is
+        {
+            Locked: true,
+            CoauthStatus: CoauthStatus.Alone
+        };
 
         // the file, which the next save is against
         var bytes = await client.OpenAsync();
@@ -211,7 +215,7 @@ public class CellStorageClientTests
         hook.Before = async () => await Assert.That((await bob.SaveAsync(Zip("bob"))).Outcome).IsEqualTo(SaveOutcome.Saved);
 
         var save = await alice.SaveAsync(Zip("alice"));
-        await Assert.That(save).IsEqualTo(new SaveResult(SaveOutcome.CoherencyFailure, "CellRequestFail", "Cell error 12 (CoherencyFailure)"));
+        await Assert.That(save).IsEqualTo(new(SaveOutcome.CoherencyFailure, "CellRequestFail", "Cell error 12 (CoherencyFailure)"));
         await Assert.That((await FileOf(host)).SameAs(Zip("bob"))).IsTrue();
         await Assert.That((await alice.SaveAsync(Zip("alice"))).Outcome).IsEqualTo(SaveOutcome.CoherencyFailure);
     }
@@ -234,9 +238,9 @@ public class CellStorageClientTests
         hook.LoseAnswer = true;
         await Assert.ThrowsAsync<HttpRequestException>(() => client.SaveAsync(Zip("lost")));
         await Assert.That((await FileOf(host)).SameAs(Zip("lost"))).IsTrue();
-        await Assert.That(await client.SaveAsync(Zip("after"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("after"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("after"))).IsTrue();
-        await Assert.That(await client.SaveAsync(Zip("after again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("after again"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("after again"))).IsTrue();
     }
 
@@ -263,10 +267,10 @@ public class CellStorageClientTests
         await client.JoinAsync(timeout);
         await Assert.That((await client.OpenAsync()).SameAs(Zip("start"))).IsTrue();
 
-        await Assert.That(await client.SaveAsync(Zip("first"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
-        await Assert.That(await client.SaveAsync(Zip("second"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("first"))).IsEqualTo(new(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("second"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("second"))).IsTrue();
-        await Assert.That(await client.SaveAsync(Zip("third"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("third"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("third"))).IsTrue();
         await Assert.That((await client.OpenAsync()).SameAs(Zip("third"))).IsTrue();
         using var other = new HttpClient(new SharePointCells(host, fileId, sharePoint));
@@ -355,14 +359,14 @@ public class CellStorageClientTests
         await Assert.That(client.HoldsLock).IsFalse();
         var status = await client.StatusAsync();
         await Assert.That(status.CoauthStatus).IsEqualTo(CoauthStatus.Alone);
-        await Assert.That(status.Lock).IsEqualTo(new CellLock(CellLockType.None, null, null));
+        await Assert.That(status.Lock).IsEqualTo(new(CellLockType.None, null, null));
         await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Lapsed);
         await Assert.That(await sharePoint.Lock()).IsNull();
-        await Assert.That(await client.SaveAsync(Zip("lapsed"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That(await client.SaveAsync(Zip("lapsed"))).IsEqualTo(new(SaveOutcome.Lapsed));
         await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
 
         await Assert.That((await client.JoinAsync(TimeSpan.FromSeconds(90))).Locked).IsTrue();
-        await Assert.That(await client.SaveAsync(Zip("joined again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await client.SaveAsync(Zip("joined again"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("joined again"))).IsTrue();
     }
 
@@ -395,11 +399,11 @@ public class CellStorageClientTests
         var kept = time.Now + minute;
         time.Advance(TimeSpan.FromSeconds(20));
         var dropped = await client.RefreshAsync();
-        await Assert.That(dropped).IsEqualTo(new RefreshResult(RefreshOutcome.Lapsed, CoauthStatus.None, "Success"));
+        await Assert.That(dropped).IsEqualTo(new(RefreshOutcome.Lapsed, CoauthStatus.None, "Success"));
         await Assert.That(client.HoldsLock).IsFalse();
         await Assert.That(client.LockExpires).IsNull();
         await Assert.That((await sharePoint.Lock())!.Expires).IsEqualTo(kept);
-        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new(SaveOutcome.Lapsed));
 
         var join = await client.JoinAsync(minute);
         await Assert.That(join.Succeeded).IsTrue();
@@ -407,7 +411,7 @@ public class CellStorageClientTests
         await Assert.That(join.Locked).IsFalse();
         await Assert.That(client.HoldsLock).IsFalse();
         await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Lapsed);
-        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new(SaveOutcome.Lapsed));
         await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
         await Assert.That((await sharePoint.Lock())!.Expires).IsEqualTo(kept);
 
@@ -423,7 +427,7 @@ public class CellStorageClientTests
             await Assert.That((await again.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Refreshed);
         }
 
-        await Assert.That(await again.SaveAsync(Zip("joined again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That(await again.SaveAsync(Zip("joined again"))).IsEqualTo(new(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("joined again"))).IsTrue();
         await again.ExitAsync();
         await Assert.That(await sharePoint.Lock()).IsNull();
@@ -453,9 +457,9 @@ public class CellStorageClientTests
         await Assert.That(await LockOf(host, fileId)).IsNull();
         await Assert.That(client.HoldsLock).IsFalse();
         var refresh = await client.RefreshAsync();
-        await Assert.That(refresh).IsEqualTo(new RefreshResult(RefreshOutcome.Lapsed, CoauthStatus.Unknown));
+        await Assert.That(refresh).IsEqualTo(new(RefreshOutcome.Lapsed, CoauthStatus.Unknown));
         await Assert.That(await LockOf(host, fileId)).IsNull();
-        await Assert.That(await client.SaveAsync(Zip("lapsed"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That(await client.SaveAsync(Zip("lapsed"))).IsEqualTo(new(SaveOutcome.Lapsed));
         await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
 
         await Assert.That((await client.JoinAsync(timeout)).Succeeded).IsTrue();
