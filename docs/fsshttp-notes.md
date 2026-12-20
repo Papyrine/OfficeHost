@@ -438,7 +438,28 @@ checking the document out.
   took it: `Success`, `CoauthStatus="Alone"`, `LockType="SchemaLock"`. It kept the lock refreshing every 40 seconds,
   so a client dropped joins again under a new `CellStorageClient`. `CellStorageClient` takes such an answer for no
   lock: the join is not `Locked`, the refresh is `Lapsed`, and nothing is saved until a join gives the lock
-  (`CellStorageClientTests.Dropped_Lapsed`).
+  (`CellStorageClientTests.SharePoint_RefreshedTooOften_Dropped`).
+- **The lock lasts whole minutes** (2026-12-17): SharePoint kept a join's lock for its `Timeout` rounded down to whole
+  minutes, to within a second. Joins for 3600, 2580, 1800, 600 and 120 seconds were kept that long; 150 seconds were
+  kept 120, and 119, 90, 86 and 61 were kept 60. A `Timeout` of 30 was refused with `LockRequestFail`, which SE takes
+  (above). So the spec's "from 60 to 3,600 the server picks its own" does not hold here.
+  - A refresh 20 seconds after the join with the same `Timeout` moved the expiry to then plus it. A lower one changed
+    nothing, and a higher one extended it: the expiry is the latest any join or refresh asked for, and with two clients
+    the latest of theirs.
+  - A client that counts its lock from the `Timeout` it asked for thinks it holds the lock up to 59 seconds after
+    SharePoint let it go. Its refresh then is answered as a join (below), so it never learns the document was free
+    meanwhile. `CellStorageClient` asks for and counts whole minutes, and refuses less than a minute
+    (`CellStorageClientTests.SharePoint_WholeMinutes`).
+- **A lapse is not told** (2026-12-17): a client that joined and then only asked `GetCoauthoringStatus`, every 5
+  seconds, lost its lock on time: REST showed it gone 62 seconds after a 60-second join, 123 after a 120-second one.
+  So `GetCoauthoringStatus` does not keep a client in the session, unlike OfficeHost's. It answered `Success`,
+  `Alone` throughout, after the lapse too. Once another user had joined, the lapsed client's `RefreshCoauthoring`
+  was answered `Success`, `Coauthoring`: a refresh from a client not in the session joins it, as on OfficeHost.
+- **The tests** of the lock (`CellStorageClientTests`, `SharePoint_*`) go through `SharePointLock`, with
+  `SharePointCells` (next section), which keeps OfficeHost's session to these: a client stays the whole minutes of its
+  `Timeout`; a client refreshing less than 30 seconds apart is dropped at its sixth refresh; and
+  `GetCoauthoringStatus` answers `Alone` with nobody else in the session. The 30 seconds and the sixth refresh are the
+  stand-in's rule for the 20 and 40 seconds measured, not a rule SharePoint is known to follow.
 
 ### A browser page saves again
 
@@ -478,7 +499,8 @@ another open, comparing it with the bytes saved.
   - once a save with `Coalesce` is applied, it replaces the revision with one of its own, of the same bytes, with none
     of the put's data elements;
   - it refuses with Cell error 16 a put that reaches a data element neither its package nor the server has, before
-    coherency is checked.
+    coherency is checked;
+  - it keeps the shared lock as the section before says (`SharePointLock`).
   - With 0.12.0's client, these tests give SharePoint's two errors, word for word.
 - **Not checked on SharePoint:** the lab (docs/sharepoint-lab.md, SharePoint SE) was not reachable on 2026-12-09, so
   the fix is checked against the double only. These are its guesses at SharePoint:

@@ -10,8 +10,8 @@ namespace OfficeHost;
 /// </summary>
 /// <remarks>
 /// Requests are MTOM framed as Word frames them, which SharePoint wants (docs/fsshttp-notes.md). Whether the client
-/// holds the lock is measured on its own clock: the timeout of the join from the last join or refresh. Open and save
-/// run one at a time; the lock operations may run alongside them.
+/// holds the lock is measured on its own clock: the timeout of the join, in whole minutes, from the last join or
+/// refresh. Open and save run one at a time; the lock operations may run alongside them.
 /// </remarks>
 public sealed class CellStorageClient
 {
@@ -117,8 +117,8 @@ public sealed class CellStorageClient
     public string SchemaLockId { get; } = WordSchemaLockId;
 
     /// <summary>
-    /// When the lock lapses, on the client's clock: the last join or refresh plus the timeout of the join. Null when
-    /// the client has not joined, or exited, or a refresh or save found the lock gone.
+    /// When the lock lapses, on the client's clock: the last join or refresh plus the timeout of the join in whole
+    /// minutes. Null when the client has not joined, or exited, or a refresh or save found the lock gone.
     /// </summary>
     public DateTimeOffset? LockExpires
     {
@@ -148,8 +148,11 @@ public sealed class CellStorageClient
     /// refreshed. Not <see cref="CoauthStatus.Alone"/> means that others are editing the document. The client holds the
     /// lock when <see cref="JoinResult.Locked"/>: a join can succeed with no lock given.
     /// </summary>
-    /// <param name="timeout">How long the lock lasts without a refresh: SharePoint takes 60 seconds to 120000
-    /// (excluded).</param>
+    /// <param name="timeout">How long the lock lasts without a refresh, from a minute: SharePoint takes up to 120000
+    /// seconds (excluded). SharePoint Server 2016 keeps a lock for whole minutes, rounding its timeout down, so the client
+    /// asks for and counts the whole minutes of it: 90 seconds are a minute.</param>
+    /// <exception cref="ArgumentOutOfRangeException">The timeout is less than a minute, which SharePoint Server 2016
+    /// refuses.</exception>
     /// <exception cref="CellStorageException">The service did not answer as one.</exception>
     public async Task<JoinResult> JoinAsync(TimeSpan timeout, Cancel cancel = default)
     {
@@ -215,7 +218,9 @@ public sealed class CellStorageClient
 
     /// <summary>
     /// Who is in the session (Coauth GetCoauthoringStatus, [MS-FSSHTTP] 3.1.4.3.7), and the lock of the document
-    /// (LockStatus, 2.3.1.50). Changes nothing on the client.
+    /// (LockStatus, 2.3.1.50). Changes nothing on the client. SharePoint Server 2016 answers <see cref="CoauthStatus.Alone"/>
+    /// to a client that is not in the session too, as one whose lock lapsed: whether the client holds the lock is
+    /// <see cref="HoldsLock"/>.
     /// </summary>
     /// <exception cref="CellStorageException">The service did not answer as one.</exception>
     public async Task<CoauthStatusResult> StatusAsync(Cancel cancel = default)
@@ -495,16 +500,20 @@ public sealed class CellStorageClient
     /// </summary>
     int TimeoutSeconds => (int) (lockTimeout ?? defaultTimeout).TotalSeconds;
 
+    /// <summary>
+    /// The seconds of the whole minutes of a lock timeout, as SharePoint Server 2016 keeps a lock: for the timeout rounded
+    /// down to whole minutes, and not for less than one (docs/fsshttp-notes.md).
+    /// </summary>
     static int Seconds(TimeSpan timeout)
     {
         var seconds = timeout.TotalSeconds;
-        if (seconds < 1 ||
+        if (seconds < 60 ||
             seconds > int.MaxValue)
         {
-            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "A lock timeout is from a second to int.MaxValue seconds");
+            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "A lock timeout is from a minute to int.MaxValue seconds");
         }
 
-        return (int) seconds;
+        return (int) seconds / 60 * 60;
     }
 
     XElement Exit() => Coauth("ExitCoauthoring", TimeoutSeconds);

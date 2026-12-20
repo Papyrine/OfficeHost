@@ -243,8 +243,8 @@ public class CellStorageClientTests
     /// <summary>
     /// A client of the site of a token through a handler of the test's own.
     /// </summary>
-    static CellStorageClient SiteClient(HttpClient http, string token) =>
-        new(http, $"http://localhost/fsshttp/{token}/_vti_bin/cellstorage.svc/CellStorageService", $"http://localhost/fsshttp/{token}/doc.docx");
+    static CellStorageClient SiteClient(HttpClient http, string token, TimeProvider? time = null) =>
+        new(http, $"http://localhost/fsshttp/{token}/_vti_bin/cellstorage.svc/CellStorageService", $"http://localhost/fsshttp/{token}/doc.docx", time);
 
     /// <summary>
     /// Saves twice against a server that keeps a save its own way, as SharePoint Server 2016 does
@@ -257,7 +257,8 @@ public class CellStorageClientTests
     {
         var (host, fileId, token) = await Start();
         await using var _ = host;
-        using var http = new HttpClient(new SharePointCells(host, fileId));
+        var sharePoint = new SharePointLock(host, fileId);
+        using var http = new HttpClient(new SharePointCells(host, fileId, sharePoint));
         var client = SiteClient(http, token);
         await client.JoinAsync(timeout);
         await Assert.That((await client.OpenAsync()).SameAs(Zip("start"))).IsTrue();
@@ -268,7 +269,7 @@ public class CellStorageClientTests
         await Assert.That(await client.SaveAsync(Zip("third"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
         await Assert.That((await FileOf(host)).SameAs(Zip("third"))).IsTrue();
         await Assert.That((await client.OpenAsync()).SameAs(Zip("third"))).IsTrue();
-        using var other = new HttpClient(new SharePointCells(host, fileId));
+        using var other = new HttpClient(new SharePointCells(host, fileId, sharePoint));
         await Assert.That((await SiteClient(other, token).OpenAsync()).SameAs(Zip("third"))).IsTrue();
     }
 
@@ -282,7 +283,7 @@ public class CellStorageClientTests
     {
         var (host, fileId, token) = await Start();
         await using var _ = host;
-        using var http = new HttpClient(new SharePointCells(host, fileId));
+        using var http = new HttpClient(new SharePointCells(host, fileId, new(host, fileId)));
         var client = SiteClient(http, token);
         await client.JoinAsync(timeout);
         await client.OpenAsync();
@@ -305,8 +306,9 @@ public class CellStorageClientTests
     {
         var (host, fileId, token) = await Start();
         await using var _ = host;
-        using var aliceHttp = new HttpClient(new SharePointCells(host, fileId));
-        using var bobHttp = new HttpClient(new SharePointCells(host, fileId));
+        var sharePoint = new SharePointLock(host, fileId);
+        using var aliceHttp = new HttpClient(new SharePointCells(host, fileId, sharePoint));
+        using var bobHttp = new HttpClient(new SharePointCells(host, fileId, sharePoint));
         var alice = SiteClient(aliceHttp, token);
         var bob = SiteClient(bobHttp, await host.Token(TestServerHost.Access(fileId, userId: "bob")));
         await alice.JoinAsync(timeout);
@@ -325,6 +327,106 @@ public class CellStorageClientTests
         await Assert.That((await alice.OpenAsync()).SameAs(Zip("bob"))).IsTrue();
         await Assert.That((await alice.SaveAsync(Zip("alice again"))).Outcome).IsEqualTo(SaveOutcome.Saved);
         await Assert.That((await FileOf(host)).SameAs(Zip("alice again"))).IsTrue();
+    }
+
+    /// <summary>
+    /// A server that keeps a lock for whole minutes, the timeout rounded down, as SharePoint Server 2016 does
+    /// (<see cref="SharePointLock"/>): a join for 90 seconds is kept a minute, and the client counts a minute. Once it
+    /// passed, the lock is gone and the client holds none, though SharePoint still answers it <c>Alone</c>. Its refresh
+    /// is not sent, as SharePoint would take it as a join, hiding that the document was free, and a save is not sent.
+    /// </summary>
+    [Test]
+    public async Task SharePoint_WholeMinutes()
+    {
+        var time = new ManualTime();
+        var (host, fileId, token) = await Start(time: time);
+        await using var _ = host;
+        var sharePoint = new SharePointLock(host, fileId);
+        using var http = new HttpClient(new SharePointCells(host, fileId, sharePoint));
+        var client = SiteClient(http, token, time);
+        await Assert.That((await client.JoinAsync(TimeSpan.FromSeconds(90))).Locked).IsTrue();
+        await client.OpenAsync();
+        var minute = time.Now + TimeSpan.FromMinutes(1);
+        await Assert.That((await sharePoint.Lock())!.Expires).IsEqualTo(minute);
+        await Assert.That(client.LockExpires).IsEqualTo(minute);
+
+        time.Advance(TimeSpan.FromSeconds(70));
+        await Assert.That(await sharePoint.Lock()).IsNull();
+        await Assert.That(client.HoldsLock).IsFalse();
+        var status = await client.StatusAsync();
+        await Assert.That(status.CoauthStatus).IsEqualTo(CoauthStatus.Alone);
+        await Assert.That(status.Lock).IsEqualTo(new CellLock(CellLockType.None, null, null));
+        await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Lapsed);
+        await Assert.That(await sharePoint.Lock()).IsNull();
+        await Assert.That(await client.SaveAsync(Zip("lapsed"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
+
+        await Assert.That((await client.JoinAsync(TimeSpan.FromSeconds(90))).Locked).IsTrue();
+        await Assert.That(await client.SaveAsync(Zip("joined again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("joined again"))).IsTrue();
+    }
+
+    /// <summary>
+    /// A client refreshing every 20 seconds, which SharePoint Server 2016 drops from the session at its sixth refresh
+    /// (<see cref="SharePointLock"/>, docs/fsshttp-notes.md): it answers that refresh, and the client's joins after,
+    /// <c>Success</c> with <c>LockType</c> and <c>CoauthStatus</c> <c>None</c>, and refreshes nothing. The refresh is
+    /// lapsed, the join not locked, and a save is not sent, though the server would take it. The lock runs out at the
+    /// expiry of the last refresh SharePoint kept. A new client of the same user, joining before that, takes the lock
+    /// alone, and keeps it refreshing every 40 seconds.
+    /// </summary>
+    [Test]
+    public async Task SharePoint_RefreshedTooOften_Dropped()
+    {
+        var time = new ManualTime();
+        var (host, fileId, token) = await Start(time: time);
+        await using var _ = host;
+        var sharePoint = new SharePointLock(host, fileId);
+        using var http = new HttpClient(new SharePointCells(host, fileId, sharePoint));
+        var client = SiteClient(http, token, time);
+        var minute = TimeSpan.FromMinutes(1);
+        await Assert.That((await client.JoinAsync(minute)).Locked).IsTrue();
+        await client.OpenAsync();
+        for (var refresh = 1; refresh <= 5; refresh++)
+        {
+            time.Advance(TimeSpan.FromSeconds(20));
+            await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Refreshed);
+        }
+
+        var kept = time.Now + minute;
+        time.Advance(TimeSpan.FromSeconds(20));
+        var dropped = await client.RefreshAsync();
+        await Assert.That(dropped).IsEqualTo(new RefreshResult(RefreshOutcome.Lapsed, CoauthStatus.None, "Success"));
+        await Assert.That(client.HoldsLock).IsFalse();
+        await Assert.That(client.LockExpires).IsNull();
+        await Assert.That((await sharePoint.Lock())!.Expires).IsEqualTo(kept);
+        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+
+        var join = await client.JoinAsync(minute);
+        await Assert.That(join.Succeeded).IsTrue();
+        await Assert.That(join.LockType).IsEqualTo(CellLockType.None);
+        await Assert.That(join.Locked).IsFalse();
+        await Assert.That(client.HoldsLock).IsFalse();
+        await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Lapsed);
+        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
+        await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
+        await Assert.That((await sharePoint.Lock())!.Expires).IsEqualTo(kept);
+
+        time.Advance(TimeSpan.FromSeconds(20));
+        var again = SiteClient(http, token, time);
+        var rejoin = await again.JoinAsync(minute);
+        await Assert.That(rejoin.Locked).IsTrue();
+        await Assert.That(rejoin.CoauthStatus).IsEqualTo(CoauthStatus.Alone);
+        await again.OpenAsync();
+        for (var refresh = 1; refresh <= 8; refresh++)
+        {
+            time.Advance(TimeSpan.FromSeconds(40));
+            await Assert.That((await again.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Refreshed);
+        }
+
+        await Assert.That(await again.SaveAsync(Zip("joined again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
+        await Assert.That((await FileOf(host)).SameAs(Zip("joined again"))).IsTrue();
+        await again.ExitAsync();
+        await Assert.That(await sharePoint.Lock()).IsNull();
     }
 
     /// <summary>
@@ -416,46 +518,6 @@ public class CellStorageClientTests
     }
 
     /// <summary>
-    /// A client SharePoint Server 2016 dropped from the session: it answers the client's refresh, and its joins after,
-    /// <c>Success</c> with <c>LockType</c> and <c>CoauthStatus</c> <c>None</c>, and refreshes nothing
-    /// (docs/fsshttp-notes.md). The refresh is lapsed, the join not locked, and a save is not sent, though the server
-    /// here would take it. Once a join gives the lock again, the client saves.
-    /// </summary>
-    [Test]
-    public async Task Dropped_Lapsed()
-    {
-        var (host, _, token) = await Start();
-        await using var _ = host;
-        var handler = new Dropping(host.CreateHandler());
-        using var http = new HttpClient(handler);
-        var client = new CellStorageClient(http, $"http://localhost/fsshttp/{token}/_vti_bin/cellstorage.svc/CellStorageService", $"http://localhost/fsshttp/{token}/doc.docx");
-        await Assert.That((await client.JoinAsync(timeout)).Locked).IsTrue();
-        await client.OpenAsync();
-        await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Refreshed);
-
-        handler.Dropped = true;
-        var refresh = await client.RefreshAsync();
-        await Assert.That(refresh).IsEqualTo(new RefreshResult(RefreshOutcome.Lapsed, CoauthStatus.None, "Success"));
-        await Assert.That(client.HoldsLock).IsFalse();
-        await Assert.That(client.LockExpires).IsNull();
-        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
-
-        var join = await client.JoinAsync(timeout);
-        await Assert.That(join.Succeeded).IsTrue();
-        await Assert.That(join.LockType).IsEqualTo(CellLockType.None);
-        await Assert.That(join.Locked).IsFalse();
-        await Assert.That(client.HoldsLock).IsFalse();
-        await Assert.That((await client.RefreshAsync()).Outcome).IsEqualTo(RefreshOutcome.Lapsed);
-        await Assert.That(await client.SaveAsync(Zip("dropped"))).IsEqualTo(new SaveResult(SaveOutcome.Lapsed));
-        await Assert.That((await FileOf(host)).SameAs(Zip("start"))).IsTrue();
-
-        handler.Dropped = false;
-        await Assert.That((await client.JoinAsync(timeout)).Locked).IsTrue();
-        await Assert.That(await client.SaveAsync(Zip("joined again"))).IsEqualTo(new SaveResult(SaveOutcome.Saved));
-        await Assert.That((await FileOf(host)).SameAs(Zip("joined again"))).IsTrue();
-    }
-
-    /// <summary>
     /// The exit as plain values, posted as a browser's <c>fetch</c> would post them as the page goes away: the session
     /// ends, and the lock with it.
     /// </summary>
@@ -519,7 +581,7 @@ public class CellStorageClientTests
 
     /// <summary>
     /// The refusals a browser editor shows: a join while a WOPI client holds the document, a join with read-only access,
-    /// and a save before the open.
+    /// and a save before the open; and a join for less than a minute.
     /// </summary>
     [Test]
     public async Task Refusals()
@@ -546,6 +608,8 @@ public class CellStorageClientTests
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => client.SaveAsync(Zip("not open")));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.JoinAsync(TimeSpan.Zero));
+        // SharePoint Server 2016 refuses a lock of less than a minute (LockRequestFail)
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.JoinAsync(TimeSpan.FromSeconds(59)));
     }
 
     /// <summary>
@@ -635,32 +699,6 @@ public class CellStorageClientTests
             }
 
             return response;
-        }
-    }
-
-    /// <summary>
-    /// Sends through another client; while <see cref="Dropped"/>, answers a join or refresh of the shared lock itself,
-    /// sending nothing on, as SharePoint Server 2016 answers a client it dropped from the session.
-    /// </summary>
-    sealed class Dropping(HttpMessageHandler inner) : DelegatingHandler(inner)
-    {
-        public bool Dropped;
-
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
-        {
-            var body = Encoding.UTF8.GetString(await request.Content!.ReadAsByteArrayAsync(cancel));
-            var lockRequest = body.Contains("CoauthRequestType=\"JoinCoauthoring\"") ||
-                              body.Contains("CoauthRequestType=\"RefreshCoauthoring\"");
-            if (!Dropped ||
-                !lockRequest)
-            {
-                return await base.SendAsync(request, cancel);
-            }
-
-            return new(HttpStatusCode.OK)
-            {
-                Content = new StringContent("""<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><ResponseVersion Version="2" MinorVersion="3" xmlns="http://schemas.microsoft.com/sharepoint/soap/"/><ResponseCollection WebUrl="http://localhost" xmlns="http://schemas.microsoft.com/sharepoint/soap/"><Response Url="http://localhost/doc.docx" RequestToken="1" HealthScore="0"><SubResponse SubRequestToken="1" ErrorCode="Success" HResult="0"><SubResponseData LockType="None" CoauthStatus="None"/></SubResponse></Response></ResponseCollection></s:Body></s:Envelope>""", Encoding.UTF8, "text/xml")
-            };
         }
     }
 

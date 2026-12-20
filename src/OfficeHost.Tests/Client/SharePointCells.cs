@@ -1,16 +1,18 @@
 /// <summary>
-/// The desktop site of OfficeHost answering for the content of one file as SharePoint Server 2016 answers a browser
-/// editor where <see cref="CellStorageClient"/> depends on it (docs/fsshttp-notes.md, "A browser page takes the shared
-/// lock"), between the client and the site:
+/// The desktop site of OfficeHost answering for the content and the shared lock of one file as SharePoint Server 2016
+/// answers a browser editor where <see cref="CellStorageClient"/> depends on it (docs/fsshttp-notes.md, "A browser page
+/// takes the shared lock"), between the client and the site:
 /// - the Storage Index of a Query Changes answer has only the mappings whose Serial Numbers the client's knowledge
 ///   lacks;
 /// - a save with <c>Coalesce</c> is kept the server's way: once it is applied, the server holds a revision of its own of
 ///   the bytes saved, with data elements of its own and none of the put's, under the Storage Index and Storage Manifest
 ///   it had;
 /// - a Put Changes whose Storage Index, or expected Storage Index, reaches a data element that neither its package nor
-///   the server has is refused with Cell error 16 (referenced data element not found), before coherency is checked.
+///   the server has is refused with Cell error 16 (referenced data element not found), before coherency is checked;
+/// - the shared lock is kept, and its Coauth requests answered, as <see cref="SharePointLock"/> says, which the clients
+///   of the document share.
 /// </summary>
-sealed class SharePointCells(TestServerHost host, string fileId) : DelegatingHandler(host.CreateHandler())
+sealed class SharePointCells(TestServerHost host, string fileId, SharePointLock sharedLock) : DelegatingHandler(host.CreateHandler())
 {
     static XNamespace soap = "http://schemas.microsoft.com/sharepoint/soap/";
     static XNamespace envelope = "http://schemas.xmlsoap.org/soap/envelope/";
@@ -18,7 +20,14 @@ sealed class SharePointCells(TestServerHost host, string fileId) : DelegatingHan
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Cancel cancel)
     {
         var message = Mtom.Read(await request.Content!.ReadAsByteArrayAsync(cancel), ContentType(request.Content));
-        var cell = message.Envelope.Descendants(soap + "SubRequest").SingleOrDefault(_ => (string?) _.Attribute("Type") == "Cell");
+        var subRequests = message.Envelope.Descendants(soap + "SubRequest").ToList();
+        if (subRequests.FirstOrDefault(_ => (string?) _.Attribute("Type") == "Coauth") is { } coauth)
+        {
+            return await sharedLock.Coauth(request, coauth, () => base.SendAsync(request, cancel), cancel);
+        }
+
+        await sharedLock.Apply(cancel);
+        var cell = subRequests.SingleOrDefault(_ => (string?) _.Attribute("Type") == "Cell");
         if (cell == null)
         {
             return await base.SendAsync(request, cancel);
@@ -50,7 +59,7 @@ sealed class SharePointCells(TestServerHost host, string fileId) : DelegatingHan
         }
     }
 
-    static string? ContentType(HttpContent content)
+    public static string? ContentType(HttpContent content)
     {
         if (content.Headers.NonValidated.TryGetValues("Content-Type", out var values))
         {
@@ -148,7 +157,20 @@ sealed class SharePointCells(TestServerHost host, string fileId) : DelegatingHan
         var writer = new MtomWriter();
         var fssHttpB = new FssHttpBResponse(
             [new FailedSubResponse(put.RequestId, RequestType.PutChanges, ResponseError.Cell(CellErrorCode.ReferencedDataElementNotFound))]);
-        var answer = new XElement(
+        var answer = Envelope(
+            new XElement(
+                soap + "SubResponse",
+                new XAttribute("SubRequestToken", token),
+                new XAttribute("ErrorCode", "CellRequestFail"),
+                new XElement(soap + "SubResponseData", writer.Include(fssHttpB.ToArray()))));
+        return Answer(request, writer, answer);
+    }
+
+    /// <summary>
+    /// The answer to a Request of one sub-request.
+    /// </summary>
+    public static XElement Envelope(XElement subResponse) =>
+        new(
             envelope + "Envelope",
             new XAttribute(XNamespace.Xmlns + "s", envelope.NamespaceName),
             new XElement(
@@ -159,15 +181,9 @@ sealed class SharePointCells(TestServerHost host, string fileId) : DelegatingHan
                     new XElement(
                         soap + "Response",
                         new XAttribute("RequestToken", "1"),
-                        new XElement(
-                            soap + "SubResponse",
-                            new XAttribute("SubRequestToken", token),
-                            new XAttribute("ErrorCode", "CellRequestFail"),
-                            new XElement(soap + "SubResponseData", writer.Include(fssHttpB.ToArray())))))));
-        return Answer(request, writer, answer);
-    }
+                        subResponse))));
 
-    static HttpResponseMessage Answer(HttpRequestMessage? request, MtomWriter writer, XElement answer)
+    public static HttpResponseMessage Answer(HttpRequestMessage? request, MtomWriter writer, XElement answer)
     {
         var body = writer.Write(answer);
         var content = new ByteArrayContent(body.Body);
