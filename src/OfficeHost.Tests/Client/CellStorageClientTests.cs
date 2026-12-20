@@ -371,6 +371,29 @@ public class CellStorageClientTests
     }
 
     /// <summary>
+    /// How long a lock lasts, known before the join: the whole minutes of the timeout, from one, which the join asks for
+    /// and counts.
+    /// </summary>
+    [Test]
+    public async Task LockLasts_WholeMinutes()
+    {
+        await Assert.That(CellStorageClient.LockLasts(TimeSpan.FromSeconds(60))).IsEqualTo(TimeSpan.FromMinutes(1));
+        await Assert.That(CellStorageClient.LockLasts(TimeSpan.FromSeconds(119.9))).IsEqualTo(TimeSpan.FromMinutes(1));
+        await Assert.That(CellStorageClient.LockLasts(TimeSpan.FromSeconds(2580))).IsEqualTo(TimeSpan.FromMinutes(43));
+        await Assert.That(CellStorageClient.LockLasts(TimeSpan.FromSeconds(int.MaxValue))).IsEqualTo(TimeSpan.FromMinutes(int.MaxValue / 60));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CellStorageClient.LockLasts(TimeSpan.FromSeconds(59.9)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CellStorageClient.LockLasts(TimeSpan.FromSeconds(int.MaxValue + 1d)));
+
+        var time = new ManualTime();
+        var (host, _, token) = await Start(time: time);
+        await using var _ = host;
+        var client = Client(host, token, time);
+        var joined = time.Now;
+        await Assert.That((await client.JoinAsync(TimeSpan.FromSeconds(150))).Locked).IsTrue();
+        await Assert.That(client.LockExpires).IsEqualTo(joined + CellStorageClient.LockLasts(TimeSpan.FromSeconds(150)));
+    }
+
+    /// <summary>
     /// A client refreshing every 20 seconds, which SharePoint Server 2016 drops from the session at its sixth refresh
     /// (<see cref="SharePointLock"/>, docs/fsshttp-notes.md): it answers that refresh, and the client's joins after,
     /// <c>Success</c> with <c>LockType</c> and <c>CoauthStatus</c> <c>None</c>, and refreshes nothing. The refresh is

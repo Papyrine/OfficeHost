@@ -449,7 +449,8 @@ checking the document out.
   - A client that counts its lock from the `Timeout` it asked for thinks it holds the lock up to 59 seconds after
     SharePoint let it go. Its refresh then is answered as a join (below), so it never learns the document was free
     meanwhile. `CellStorageClient` asks for and counts whole minutes, and refuses less than a minute
-    (`CellStorageClientTests.SharePoint_WholeMinutes`).
+    (`CellStorageClientTests.SharePoint_WholeMinutes`); `CellStorageClient.LockLasts` says how long a timeout keeps
+    the lock, before the join.
 - **A lapse is not told** (2026-12-17): a client that joined and then only asked `GetCoauthoringStatus`, every 5
   seconds, lost its lock on time: REST showed it gone 62 seconds after a 60-second join, 123 after a 120-second one.
   So `GetCoauthoringStatus` does not keep a client in the session, unlike OfficeHost's. It answered `Success`,

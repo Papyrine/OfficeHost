@@ -144,27 +144,47 @@ public sealed class CellStorageClient
     public bool IsOpen => content != null;
 
     /// <summary>
+    /// How long a lock joined for <paramref name="timeout"/> lasts without a refresh, as <see cref="JoinAsync"/> asks
+    /// for and counts it: SharePoint Server 2016 keeps a lock for whole minutes, rounding its timeout down, so 90 seconds
+    /// are a minute (docs/fsshttp-notes.md). For a caller that has to know before it joins, as one that plans its
+    /// refreshes by it does.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The timeout is less than a minute, which SharePoint Server 2016
+    /// refuses, or more than int.MaxValue seconds.</exception>
+    public static TimeSpan LockLasts(TimeSpan timeout)
+    {
+        var seconds = timeout.TotalSeconds;
+        if (seconds < 60 ||
+            seconds > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "A lock timeout is from a minute to int.MaxValue seconds");
+        }
+
+        return TimeSpan.FromMinutes((int) seconds / 60);
+    }
+
+    /// <summary>
     /// Joins the shared lock (Coauth JoinCoauthoring, [MS-FSSHTTP] 3.1.4.3.1), for <paramref name="timeout"/> unless
     /// refreshed. Not <see cref="CoauthStatus.Alone"/> means that others are editing the document. The client holds the
     /// lock when <see cref="JoinResult.Locked"/>: a join can succeed with no lock given.
     /// </summary>
     /// <param name="timeout">How long the lock lasts without a refresh, from a minute: SharePoint takes up to 120000
     /// seconds (excluded). SharePoint Server 2016 keeps a lock for whole minutes, rounding its timeout down, so the client
-    /// asks for and counts the whole minutes of it: 90 seconds are a minute.</param>
+    /// asks for and counts the whole minutes of it (<see cref="LockLasts"/>): 90 seconds are a minute.</param>
     /// <exception cref="ArgumentOutOfRangeException">The timeout is less than a minute, which SharePoint Server 2016
     /// refuses.</exception>
     /// <exception cref="CellStorageException">The service did not answer as one.</exception>
     public async Task<JoinResult> JoinAsync(TimeSpan timeout, Cancel cancel = default)
     {
-        var seconds = Seconds(timeout);
+        var lasts = LockLasts(timeout);
         var sent = time.GetUtcNow();
-        var result = await SendOne(new(), Coauth("JoinCoauthoring", seconds), cancel);
+        var result = await SendOne(new(), Coauth("JoinCoauthoring", (int) lasts.TotalSeconds), cancel);
         var lockType = LockTypeOf(result.Attribute("LockType"));
         if (result.Succeeded &&
             lockType != CellLockType.None)
         {
-            lockTimeout = TimeSpan.FromSeconds(seconds);
-            lockExpires = sent + lockTimeout.Value;
+            lockTimeout = lasts;
+            lockExpires = sent + lasts;
         }
         else
         {
@@ -499,22 +519,6 @@ public sealed class CellStorageClient
     /// src/sharepoint-lab/Compare-CellStorage.ps1 sends one with each.
     /// </summary>
     int TimeoutSeconds => (int) (lockTimeout ?? defaultTimeout).TotalSeconds;
-
-    /// <summary>
-    /// The seconds of the whole minutes of a lock timeout, as SharePoint Server 2016 keeps a lock: for the timeout rounded
-    /// down to whole minutes, and not for less than one (docs/fsshttp-notes.md).
-    /// </summary>
-    static int Seconds(TimeSpan timeout)
-    {
-        var seconds = timeout.TotalSeconds;
-        if (seconds < 60 ||
-            seconds > int.MaxValue)
-        {
-            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "A lock timeout is from a minute to int.MaxValue seconds");
-        }
-
-        return (int) seconds / 60 * 60;
-    }
 
     XElement Exit() => Coauth("ExitCoauthoring", TimeoutSeconds);
 
