@@ -434,8 +434,10 @@ checking the document out.
   `LockType="None"`, did not move the lock's expiry, and the lock ran out under the editor. A 120-second lock
   refreshed every 20 seconds was dropped at the same time; a 60-second lock refreshed every 40 seconds was kept over
   five minutes. Once dropped, every `JoinCoauthoring` with the same ClientID was answered the same way, taking no
-  lock. Whether a new ClientID can join again was not tried. `CellStorageClient` takes such an answer for no lock:
-  the join is not `Locked`, the refresh is `Lapsed`, and nothing is saved until a join gives the lock
+  lock. A new ClientID of the same user (2026-12-20), joining 20 seconds after the drop, before the lock ran out,
+  took it: `Success`, `CoauthStatus="Alone"`, `LockType="SchemaLock"`. It kept the lock refreshing every 40 seconds,
+  so a client dropped joins again under a new `CellStorageClient`. `CellStorageClient` takes such an answer for no
+  lock: the join is not `Locked`, the refresh is `Lapsed`, and nothing is saved until a join gives the lock
   (`CellStorageClientTests.Dropped_Lapsed`).
 
 ### A browser page saves again
