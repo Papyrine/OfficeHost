@@ -563,7 +563,11 @@ var client = new CellStorageClient(http, serviceUrl, documentUrl);
 // FileAlreadyLockedOnServer, with the holder in the ErrorMessage, when another lock holds it.
 // Locked, not only Succeeded: SharePoint can answer Success giving no lock
 var join = await client.JoinAsync(TimeSpan.FromMinutes(30));
-var editable = join.Locked && join.CoauthStatus == CoauthStatus.Alone;
+var editable = join is
+{
+    Locked: true,
+    CoauthStatus: CoauthStatus.Alone
+};
 
 // the file, which the next save is against
 var bytes = await client.OpenAsync();
@@ -584,7 +588,7 @@ var exit = client.ExitRequest();
 // or, while the page is there
 await client.ExitAsync();
 ```
-<sup><a href='/src/OfficeHost.Tests/Client/CellStorageClientTests.cs#L95-L124' title='Snippet source file'>snippet source</a> | <a href='#snippet-CellStorageClient' title='Start of snippet'>anchor</a></sup>
+<sup><a href='/src/OfficeHost.Tests/Client/CellStorageClientTests.cs#L95-L128' title='Snippet source file'>snippet source</a> | <a href='#snippet-CellStorageClient' title='Start of snippet'>anchor</a></sup>
 <!-- endSnippet -->
 
 * **The lock:** `JoinAsync` (Coauth `JoinCoauthoring`), `RefreshAsync`, `StatusAsync` (`GetCoauthoringStatus` and `LockStatus`: who is in the session, and who holds the lock) and `ExitAsync`, under Word's SchemaLockID and a ClientID of the client's own. Whether the client holds the lock is measured on its own clock (`HoldsLock`, `LockExpires`, an optional `TimeProvider`): the server would take a lapsed lock again as a join, hiding that others could have taken and saved the document meanwhile, so a lapsed lock is reported, not refreshed. SharePoint Server 2016 keeps a lock for whole minutes, rounding the timeout down, so the client asks for and counts whole minutes, from one: a join for 90 seconds holds the lock a minute. `StatusAsync` answers `Alone` there to a client whose lock lapsed too: whether it holds the lock is `HoldsLock`. A join or refresh answered `Success` that names no lock (`LockType` `None`, as SharePoint Server 2016 answers a client it dropped from the session) holds nothing: the join is not `Locked`, the refresh is `Lapsed`.
